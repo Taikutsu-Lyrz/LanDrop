@@ -1,0 +1,344 @@
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tauri::AppHandle;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    sync::{RwLock, Semaphore},
+    time::{sleep, timeout},
+};
+
+use crate::{
+    app::AppState,
+    discovery::service::DiscoveryCommand,
+    events, transfer,
+    types::{Availability, TransferStatus},
+};
+
+const MAX_REQUEST: u64 = 2 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Request {
+    List {
+        refresh: bool,
+    },
+    Send {
+        device_id: String,
+        paths: Vec<PathBuf>,
+        pair_code: Option<String>,
+    },
+    Status {
+        transfer_id: String,
+    },
+    ReceiveState,
+    ActiveTransfers,
+    RespondToIncoming {
+        transfer_id: String,
+        accept: bool,
+        save_path: Option<String>,
+    },
+    SetReceiving {
+        enabled: bool,
+        stop_background: bool,
+    },
+    Show,
+}
+
+fn create_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+    ServerOptions::new()
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .create(name)
+}
+
+pub async fn start(background: bool) -> Result<Option<(String, NamedPipeServer)>, String> {
+    let profile = std::env::var("LOCALAPPDATA").map_err(|error| error.to_string())?;
+    let name = format!(
+        r"\\.\pipe\WinLook-LanDrop-v1-{:x}",
+        Sha256::digest(profile.as_bytes())
+    );
+    match create_pipe(&name, true) {
+        Ok(pipe) => Ok(Some((name, pipe))),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if background {
+                return Ok(None);
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(mut client) = ClientOptions::new().open(&name) {
+                    if client.write_all(b"{\"action\":\"show\"}\n").await.is_ok() {
+                        let mut response = Vec::new();
+                        if timeout(
+                            Duration::from_secs(2),
+                            BufReader::new(client)
+                                .take(4096)
+                                .read_until(b'\n', &mut response),
+                        )
+                        .await
+                        .is_ok()
+                            && serde_json::from_slice::<Value>(&response)
+                                .ok()
+                                .and_then(|value| value["shown"].as_bool())
+                                == Some(true)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(150)).await;
+            }
+            Err("Could not open the running LanDrop window".to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn serve(
+    (name, mut listener): (String, NamedPipeServer),
+    state: AppState,
+    app: AppHandle,
+    background: bool,
+) {
+    tauri::async_runtime::spawn(async move {
+        let slots = Arc::new(Semaphore::new(8));
+        let operations = Arc::new(RwLock::new(()));
+        loop {
+            if let Err(error) = listener.connect().await {
+                tracing::warn!("WinLook bridge connection: {error}");
+                let _ = listener.disconnect();
+                sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                let _ = listener.disconnect();
+                continue;
+            };
+            match create_pipe(&name, false) {
+                Ok(next) => {
+                    let client = std::mem::replace(&mut listener, next);
+                    let (state, app) = (state.clone(), app.clone());
+                    let operations = operations.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _permit = permit;
+                        reply(client, &state, &app, background, &operations).await;
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!("WinLook bridge listener: {error}");
+                    let _ = listener.disconnect();
+                    sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+    });
+}
+
+async fn reply(
+    mut client: NamedPipeServer,
+    state: &AppState,
+    app: &AppHandle,
+    background: bool,
+    operations: &RwLock<()>,
+) {
+    let mut bytes = Vec::new();
+    let mut reader = BufReader::new(&mut client).take(MAX_REQUEST + 1);
+    let Ok(Ok(_)) = timeout(Duration::from_secs(3), reader.read_until(b'\n', &mut bytes)).await
+    else {
+        return;
+    };
+    if bytes.len() as u64 > MAX_REQUEST || bytes.last() != Some(&b'\n') {
+        return;
+    }
+    drop(reader);
+    let mut unexpected = [0];
+    let mut stopping = None;
+    let response = match serde_json::from_slice(&bytes) {
+        Ok(Request::SetReceiving {
+            enabled: false,
+            stop_background: true,
+        }) => match operations.try_write() {
+            Ok(guard) => {
+                let result = stop_receiving(state, app, background).await;
+                if result.is_ok() {
+                    stopping = Some(guard);
+                }
+                result
+            }
+            Err(_) => Err("LanDrop is busy. Try again after the current operation.".into()),
+        },
+        Ok(request) => tokio::select! {
+            biased;
+            _ = client.read(&mut unexpected) => return,
+            result = async {
+                let _operation = operations.read().await;
+                process(request, state, app).await
+            } => result,
+        },
+        Err(_) => Err("Invalid LanDrop request".into()),
+    };
+    let result = response.unwrap_or_else(|error| json!({ "error": error }));
+    if let Ok(mut data) = serde_json::to_vec(&result) {
+        data.push(b'\n');
+        let _ = timeout(Duration::from_secs(3), client.write_all(&data)).await;
+    }
+    if stopping.is_some() {
+        app.exit(0);
+    }
+}
+
+async fn stop_receiving(
+    state: &AppState,
+    app: &AppHandle,
+    background: bool,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    if !background || app.get_webview_window("main").is_some() {
+        return Err(
+            "LanDrop is open. Close its window before stopping the background helper.".into(),
+        );
+    }
+    let current = state.bootstrap().await;
+    if current.incoming_offer.is_some()
+        || current.transfers.iter().any(|item| {
+            matches!(
+                item.status,
+                TransferStatus::Scanning
+                    | TransferStatus::AwaitingAccept
+                    | TransferStatus::Accepted
+                    | TransferStatus::Transferring
+                    | TransferStatus::Paused
+            )
+        })
+    {
+        return Err("A LanDrop transfer is active. Try again when it finishes.".into());
+    }
+    state.set_receive_enabled(false).await;
+    state.persist_state_snapshot().await?;
+    Ok(json!({ "receiving": false, "stopped": true }))
+}
+
+async fn process(request: Request, state: &AppState, app: &AppHandle) -> Result<Value, String> {
+    match request {
+        Request::ActiveTransfers => {
+            let transfers = state.active_transfers().await;
+            let incoming_offer = state.pending_incoming_offer().await;
+            let receive_folder = if incoming_offer.is_some() {
+                state.receive_folder().await
+            } else {
+                None
+            };
+            let (instance, outcomes) = state.transfer_outcomes();
+            Ok(json!({
+                "transfers": transfers, "instanceId": instance, "outcomes": outcomes,
+                "incomingOffer": incoming_offer, "receiveFolder": receive_folder
+            }))
+        }
+        Request::RespondToIncoming {
+            transfer_id,
+            accept,
+            save_path,
+        } => {
+            if accept {
+                let folder = save_path
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .filter(|folder| folder.is_absolute())
+                    .ok_or("Choose a folder for the incoming files")?;
+                if !tokio::fs::metadata(folder)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_dir())
+                {
+                    return Err("The download folder is unavailable".into());
+                }
+            }
+            transfer::control::respond_to_offer(
+                state.clone(),
+                app.clone(),
+                transfer_id,
+                accept,
+                save_path,
+            )
+            .await?;
+            Ok(json!({ "responded": true }))
+        }
+        Request::ReceiveState => Ok(json!({ "receiving": state.receive_enabled().await })),
+        Request::SetReceiving { enabled, .. } => {
+            let settings = state.set_receive_enabled(enabled).await;
+            events::emit_settings_updated(app, &settings)?;
+            Ok(json!({ "receiving": enabled }))
+        }
+        Request::List { refresh } => {
+            if refresh {
+                state.send_discovery_command(DiscoveryCommand::ProbeNow);
+            }
+            let peers = state
+                .peers()
+                .await
+                .into_iter()
+                .filter(|peer| peer.availability == Availability::Available)
+                .map(|peer| {
+                    json!({
+                        "id": peer.device_id,
+                        "name": peer.name,
+                        "kind": peer.device_kind,
+                        "pairCode": peer.requires_pair_code
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({ "devices": peers }))
+        }
+        Request::Send {
+            device_id,
+            paths,
+            pair_code,
+        } => {
+            let peer = state
+                .peer_by_id(&device_id)
+                .await
+                .filter(|peer| peer.availability == Availability::Available)
+                .ok_or("This device is no longer available")?;
+            if peer.requires_pair_code
+                && !pair_code.as_ref().is_some_and(|code| {
+                    code.len() == 6 && code.bytes().all(|ch| ch.is_ascii_digit())
+                })
+            {
+                return Err("Enter the receiving device’s six-digit pair code".into());
+            }
+            if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
+                return Err("Select local files or folders to send".into());
+            }
+            let draft =
+                tokio::task::spawn_blocking(move || transfer::scanner::build_send_draft(paths))
+                    .await
+                    .map_err(|error| error.to_string())??;
+            let transfer = transfer::control::send_offer_with_draft(
+                state.clone(),
+                app.clone(),
+                device_id,
+                pair_code,
+                draft,
+            )
+            .await?;
+            Ok(json!({ "transferId": transfer.transfer_id }))
+        }
+        Request::Status { transfer_id } => {
+            let transfer = state
+                .transfer_by_id(&transfer_id)
+                .await
+                .ok_or("Transfer is no longer available")?;
+            Ok(json!({ "status": transfer.status, "detail": transfer.current_file }))
+        }
+        Request::Show => {
+            crate::show_main_window(app).map_err(|error| error.to_string())?;
+            Ok(json!({ "shown": true }))
+        }
+    }
+}

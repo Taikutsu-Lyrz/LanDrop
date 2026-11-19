@@ -163,8 +163,7 @@ pub async fn respond_to_offer(
     state
         .respond_to_pending_incoming(&transfer_id, IncomingTransferDecision { accept, save_path })
         .await?;
-    if !accept {
-        state.set_incoming_offer(None).await;
+    if !accept && state.clear_incoming_offer(&transfer_id).await {
         events::emit_incoming_transfer(&app, &None)?;
     }
     Ok(())
@@ -212,7 +211,7 @@ pub async fn set_transfer_paused(
     emit_transfers(&state, &app).await
 }
 
-async fn send_offer_with_draft(
+pub(crate) async fn send_offer_with_draft(
     state: AppState,
     app: tauri::AppHandle,
     target_device_id: String,
@@ -251,6 +250,7 @@ async fn send_offer_with_draft_with_id(
     let summary = TransferSummary {
         transfer_id: transfer_id.clone(),
         peer_name: peer.name.clone(),
+        display_name: draft.top_level_items.first().map(|item| item.name.clone()),
         direction: TransferDirection::Outgoing,
         status: TransferStatus::AwaitingAccept,
         file_count: draft.file_count,
@@ -691,6 +691,7 @@ async fn handle_incoming_offer(
     let summary = TransferSummary {
         transfer_id: incoming_offer.transfer_id.clone(),
         peer_name: incoming_offer.sender_name.clone(),
+        display_name: incoming_offer.top_level_items.first().map(|item| item.name.clone()),
         direction: TransferDirection::Incoming,
         status: TransferStatus::AwaitingAccept,
         file_count: incoming_offer.file_count,

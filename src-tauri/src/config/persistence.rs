@@ -111,6 +111,7 @@ mod tests {
         let transfers = vec![TransferSummary {
             transfer_id: "abc".to_string(),
             peer_name: "Peer".to_string(),
+            display_name: None,
             direction: TransferDirection::Outgoing,
             status: TransferStatus::Transferring,
             file_count: 4,

@@ -85,6 +85,8 @@ pub struct LocalAdapter {
 pub struct TransferSummary {
     pub transfer_id: String,
     pub peer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub direction: TransferDirection,
     pub status: TransferStatus,
     pub file_count: u32,

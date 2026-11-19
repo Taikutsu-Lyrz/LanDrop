@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +35,8 @@ struct AppStateInner {
     incoming_offer: RwLock<Option<IncomingTransferOffer>>,
     send_draft: RwLock<Option<SendDraft>>,
     transfers: RwLock<Vec<TransferSummary>>,
+    #[cfg(windows)]
+    transfer_outcomes: Mutex<VecDeque<TransferOutcome>>,
     launched_at_ms: u64,
     device_id: String,
     instance_id: String,
@@ -46,6 +50,15 @@ struct AppStateInner {
     retryable_outgoing: AsyncMutex<HashMap<String, RetryableOutgoingTransfer>>,
     remote_server_running: AtomicBool,
     remote_access_status: RwLock<RemoteAccessStatus>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TransferOutcome {
+    sequence: u64,
+    occurred_at_ms: u64,
+    completed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +164,8 @@ impl AppState {
                 incoming_offer: RwLock::new(None),
                 send_draft: RwLock::new(None),
                 transfers: RwLock::new(Vec::new()),
+                #[cfg(windows)]
+                transfer_outcomes: Mutex::new(VecDeque::new()),
                 launched_at_ms: now_ms(),
                 device_id: Uuid::new_v4().to_string(),
                 instance_id: Uuid::new_v4().to_string(),
@@ -264,6 +279,11 @@ impl AppState {
         self.send_discovery_command(discovery::service::DiscoveryCommand::AnnounceNow);
         self.persist_state_background();
         next
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn receive_enabled(&self) -> bool {
+        self.inner.settings.read().await.receive_enabled
     }
 
     pub async fn set_remote_access_enabled(&self, enabled: bool) -> AppSettings {
@@ -612,6 +632,17 @@ impl AppState {
         *self.inner.incoming_offer.write().await = offer;
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn pending_incoming_offer(&self) -> Option<IncomingTransferOffer> {
+        let offer = self.inner.incoming_offer.read().await.clone()?;
+        self.inner.pending_incoming.lock().await.contains_key(&offer.transfer_id).then_some(offer)
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn receive_folder(&self) -> Option<String> {
+        self.inner.settings.read().await.default_receive_folder.clone()
+    }
+
     pub async fn clear_incoming_offer(&self, transfer_id: &str) -> bool {
         let mut offer = self.inner.incoming_offer.write().await;
         if offer
@@ -674,6 +705,27 @@ impl AppState {
         self.persist_state_background();
     }
 
+    #[cfg(windows)]
+    pub async fn transfer_by_id(&self, id: &str) -> Option<TransferSummary> {
+        self.inner.transfers.read().await.iter().find(|transfer| transfer.transfer_id == id).cloned()
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn active_transfers(&self) -> Vec<TransferSummary> {
+        self.inner.transfers.read().await.iter()
+            .filter(|item| item.total_bytes > 0 &&
+                matches!(item.status, TransferStatus::Transferring | TransferStatus::Paused))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn transfer_outcomes(&self) -> (&str, Vec<TransferOutcome>) {
+        let outcomes = self.inner.transfer_outcomes.lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (&self.inner.instance_id, outcomes.iter().cloned().collect())
+    }
+
     pub async fn set_transfer_status(
         &self,
         transfer_id: &str,
@@ -710,6 +762,20 @@ impl AppState {
                 && !matches!(status, TransferStatus::Canceled)
             {
                 return;
+            }
+            #[cfg(windows)]
+            if !is_terminal && matches!(status, TransferStatus::Completed | TransferStatus::Failed) {
+                let mut outcomes = self.inner.transfer_outcomes.lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let sequence = outcomes.back().map_or(1, |last| last.sequence + 1);
+                if outcomes.len() == 32 {
+                    outcomes.pop_front();
+                }
+                outcomes.push_back(TransferOutcome {
+                    sequence,
+                    occurred_at_ms: now_ms(),
+                    completed: matches!(status, TransferStatus::Completed),
+                });
             }
             summary.status = status;
             summary.current_file = current_file;
@@ -939,7 +1005,7 @@ impl AppState {
         });
     }
 
-    async fn persist_state_snapshot(&self) -> Result<(), String> {
+    pub(crate) async fn persist_state_snapshot(&self) -> Result<(), String> {
         // Status and cleanup both request saves. Serialize the snapshot reads
         // and writes so their shared temporary file cannot collide or restore
         // an older awaiting/active status over the cancellation.
@@ -1040,6 +1106,7 @@ mod cancellation_tests {
         state.inner.transfers.write().await.push(TransferSummary {
             transfer_id: "test-save".into(),
             peer_name: "Phone".into(),
+            display_name: None,
             direction: TransferDirection::Incoming,
             status: TransferStatus::Canceled,
             file_count: 1,
@@ -1080,6 +1147,7 @@ mod cancellation_tests {
             .upsert_transfer(TransferSummary {
                 transfer_id: "test-cancel".into(),
                 peer_name: "Phone".into(),
+                display_name: None,
                 direction: TransferDirection::Incoming,
                 status: TransferStatus::Transferring,
                 file_count: 6,

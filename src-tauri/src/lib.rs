@@ -10,26 +10,69 @@ mod remote;
 mod remote_codec;
 mod transfer;
 mod types;
-mod windows_integration;
 mod wifi_direct;
+mod windows_integration;
+#[cfg(windows)]
+mod winlook;
 
 use app::AppState;
-use tauri::Manager;
+use tauri::{AppHandle, Manager, WebviewWindowBuilder};
+
+fn show_main_window(app: &AppHandle) -> tauri::Result<()> {
+    let window = if let Some(window) = app.get_webview_window("main") {
+        window
+    } else {
+        let Some(config) = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == "main")
+        else {
+            return Ok(());
+        };
+        WebviewWindowBuilder::from_config(app, config)?.build()?
+    };
+    window.show()?;
+    #[cfg(desktop)]
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    Ok(())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init();
 
+    #[cfg(windows)]
+    let background = std::env::args_os().any(|arg| arg == "--winlook-background");
+    #[cfg(not(windows))]
+    let background = false;
+    #[cfg(windows)]
+    let bridge = match tauri::async_runtime::block_on(winlook::start(background)) {
+        Ok(Some(bridge)) => bridge,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::error!("WinLook bridge startup: {error}");
+            return;
+        }
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
-        .setup(|app| {
+        .setup(move |app| {
             let state = app.state::<AppState>().inner().clone();
             tauri::async_runtime::block_on(state.initialize_persistence())?;
             state.start_discovery(app.handle().clone());
             state.start_control_server(app.handle().clone());
             state.start_remote_server(app.handle().clone());
+            #[cfg(windows)]
+            winlook::serve(bridge, state, app.handle().clone(), background);
+            if !background {
+                show_main_window(app.handle())?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
