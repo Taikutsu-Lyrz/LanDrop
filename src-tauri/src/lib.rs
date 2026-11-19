@@ -10,6 +10,8 @@ mod remote;
 mod remote_codec;
 mod transfer;
 mod types;
+#[cfg(windows)]
+mod quick_share;
 mod wifi_direct;
 mod windows_integration;
 #[cfg(windows)]

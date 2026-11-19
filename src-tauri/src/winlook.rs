@@ -3,18 +3,20 @@ use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    sync::{RwLock, Semaphore},
+    sync::{Mutex, RwLock, Semaphore},
     time::{sleep, timeout},
 };
 
 use crate::{
     app::AppState,
     discovery::service::DiscoveryCommand,
-    events, transfer,
+    events,
+    quick_share::QuickShare,
+    transfer,
     types::{Availability, TransferStatus},
 };
 
@@ -110,6 +112,9 @@ pub fn serve(
     tauri::async_runtime::spawn(async move {
         let slots = Arc::new(Semaphore::new(8));
         let operations = Arc::new(RwLock::new(()));
+        let quick_share = Arc::new(Mutex::new(
+            app.path().download_dir().ok().map(QuickShare::new),
+        ));
         loop {
             if let Err(error) = listener.connect().await {
                 tracing::warn!("WinLook bridge connection: {error}");
@@ -126,9 +131,10 @@ pub fn serve(
                     let client = std::mem::replace(&mut listener, next);
                     let (state, app) = (state.clone(), app.clone());
                     let operations = operations.clone();
+                    let quick_share = quick_share.clone();
                     tauri::async_runtime::spawn(async move {
                         let _permit = permit;
-                        reply(client, &state, &app, background, &operations).await;
+                        reply(client, &state, &app, background, &operations, &quick_share).await;
                     });
                 }
                 Err(error) => {
@@ -147,6 +153,7 @@ async fn reply(
     app: &AppHandle,
     background: bool,
     operations: &RwLock<()>,
+    quick_share: &Mutex<Option<QuickShare>>,
 ) {
     let mut bytes = Vec::new();
     let mut reader = BufReader::new(&mut client).take(MAX_REQUEST + 1);
@@ -166,7 +173,7 @@ async fn reply(
             stop_background: true,
         }) => match operations.try_write() {
             Ok(guard) => {
-                let result = stop_receiving(state, app, background).await;
+                let result = stop_receiving(state, app, background, quick_share).await;
                 if result.is_ok() {
                     stopping = Some(guard);
                 }
@@ -179,7 +186,7 @@ async fn reply(
             _ = client.read(&mut unexpected) => return,
             result = async {
                 let _operation = operations.read().await;
-                process(request, state, app).await
+                process(request, state, app, quick_share).await
             } => result,
         },
         Err(_) => Err("Invalid LanDrop request".into()),
@@ -198,8 +205,8 @@ async fn stop_receiving(
     state: &AppState,
     app: &AppHandle,
     background: bool,
+    quick_share: &Mutex<Option<QuickShare>>,
 ) -> Result<Value, String> {
-    use tauri::Manager;
     if !background || app.get_webview_window("main").is_some() {
         return Err(
             "LanDrop is open. Close its window before stopping the background helper.".into(),
@@ -220,21 +227,50 @@ async fn stop_receiving(
     {
         return Err("A LanDrop transfer is active. Try again when it finishes.".into());
     }
+    if let Some(receiver) = quick_share.lock().await.as_mut() {
+        let snapshot = receiver
+            .snapshot(state.receive_enabled().await, state)
+            .await;
+        if !snapshot["transfer"].is_null() || !snapshot["incomingOffer"].is_null() {
+            return Err("A Quick Share transfer is active. Try again when it finishes.".into());
+        }
+        receiver.snapshot(false, state).await;
+    }
     state.set_receive_enabled(false).await;
     state.persist_state_snapshot().await?;
     Ok(json!({ "receiving": false, "stopped": true }))
 }
 
-async fn process(request: Request, state: &AppState, app: &AppHandle) -> Result<Value, String> {
+async fn process(
+    request: Request,
+    state: &AppState,
+    app: &AppHandle,
+    quick_share: &Mutex<Option<QuickShare>>,
+) -> Result<Value, String> {
     match request {
         Request::ActiveTransfers => {
-            let transfers = state.active_transfers().await;
-            let incoming_offer = state.pending_incoming_offer().await;
-            let receive_folder = if incoming_offer.is_some() {
-                state.receive_folder().await
-            } else {
-                None
-            };
+            let mut transfers = serde_json::to_value(state.active_transfers().await)
+                .map_err(|error| error.to_string())?;
+            let mut incoming_offer = serde_json::to_value(state.pending_incoming_offer().await)
+                .map_err(|error| error.to_string())?;
+            let mut receive_folder = Value::Null;
+            if !incoming_offer.is_null() {
+                receive_folder = json!(state.receive_folder().await);
+            }
+            if let Some(receiver) = quick_share.lock().await.as_mut() {
+                let mut snapshot = receiver
+                    .snapshot(state.receive_enabled().await, state)
+                    .await;
+                if let Some(items) = transfers.as_array_mut() {
+                    if snapshot["transfer"].is_object() {
+                        items.push(snapshot["transfer"].take());
+                    }
+                }
+                if !snapshot["incomingOffer"].is_null() {
+                    incoming_offer = snapshot["incomingOffer"].take();
+                    receive_folder = snapshot["receiveFolder"].take();
+                }
+            }
             let (instance, outcomes) = state.transfer_outcomes();
             Ok(json!({
                 "transfers": transfers, "instanceId": instance, "outcomes": outcomes,
@@ -246,6 +282,17 @@ async fn process(request: Request, state: &AppState, app: &AppHandle) -> Result<
             accept,
             save_path,
         } => {
+            if transfer_id.starts_with("quick-share-") {
+                let mut receiver = quick_share.lock().await;
+                if accept && !state.receive_enabled().await {
+                    return Err("Receiving is paused".into());
+                }
+                return receiver
+                    .as_mut()
+                    .ok_or("Quick Share is unavailable")?
+                    .respond(&transfer_id, accept)
+                    .await;
+            }
             if accept {
                 let folder = save_path
                     .as_deref()
@@ -272,6 +319,11 @@ async fn process(request: Request, state: &AppState, app: &AppHandle) -> Result<
         Request::ReceiveState => Ok(json!({ "receiving": state.receive_enabled().await })),
         Request::SetReceiving { enabled, .. } => {
             let settings = state.set_receive_enabled(enabled).await;
+            if !enabled {
+                if let Some(receiver) = quick_share.lock().await.as_mut() {
+                    receiver.snapshot(false, state).await;
+                }
+            }
             events::emit_settings_updated(app, &settings)?;
             Ok(json!({ "receiving": enabled }))
         }

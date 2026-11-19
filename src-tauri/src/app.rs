@@ -726,6 +726,21 @@ impl AppState {
         (&self.inner.instance_id, outcomes.iter().cloned().collect())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn record_transfer_outcome(&self, completed: bool) {
+        let mut outcomes = self.inner.transfer_outcomes.lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let sequence = outcomes.back().map_or(1, |last| last.sequence + 1);
+        if outcomes.len() == 32 {
+            outcomes.pop_front();
+        }
+        outcomes.push_back(TransferOutcome {
+            sequence,
+            occurred_at_ms: now_ms(),
+            completed,
+        });
+    }
+
     pub async fn set_transfer_status(
         &self,
         transfer_id: &str,
@@ -765,17 +780,7 @@ impl AppState {
             }
             #[cfg(windows)]
             if !is_terminal && matches!(status, TransferStatus::Completed | TransferStatus::Failed) {
-                let mut outcomes = self.inner.transfer_outcomes.lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let sequence = outcomes.back().map_or(1, |last| last.sequence + 1);
-                if outcomes.len() == 32 {
-                    outcomes.pop_front();
-                }
-                outcomes.push_back(TransferOutcome {
-                    sequence,
-                    occurred_at_ms: now_ms(),
-                    completed: matches!(status, TransferStatus::Completed),
-                });
+                self.record_transfer_outcome(matches!(status, TransferStatus::Completed));
             }
             summary.status = status;
             summary.current_file = current_file;
