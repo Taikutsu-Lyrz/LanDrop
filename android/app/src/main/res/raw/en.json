@@ -168,7 +168,11 @@
     "Remote computer": "Remote computer",
     "Pair code required or invalid.": "Pair code required or invalid.",
     "Transfer canceled by user.": "Transfer canceled by user.",
-    "Busy": "Busy"
+    "Busy": "Busy",
+    "Back": "Back",
+    "Finish setup": "Finish setup",
+    "System default": "System default",
+    "Follow device theme": "Follow device theme"
   },
   "android": {
     "Scan the QR code shown by the receiving computer.": "Scan the QR code shown by the receiving computer.",

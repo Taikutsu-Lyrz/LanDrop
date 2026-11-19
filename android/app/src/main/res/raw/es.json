@@ -168,7 +168,11 @@
     "Remote computer": "Ordenador remoto",
     "Pair code required or invalid.": "El código de vinculación es obligatorio o no es válido.",
     "Transfer canceled by user.": "El usuario canceló la transferencia.",
-    "Busy": "Ocupado"
+    "Busy": "Ocupado",
+    "Back": "Atrás",
+    "Finish setup": "Finalizar",
+    "System default": "Predeterminado del sistema",
+    "Follow device theme": "Usar el tema del dispositivo"
   },
   "android": {
     "Scan the QR code shown by the receiving computer.": "Escanea el código QR que aparece en el ordenador receptor.",

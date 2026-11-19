@@ -18,6 +18,7 @@
         android:theme="@style/Theme.LanDrop">
         <activity
             android:name=".MainActivity"
+            android:configChanges="uiMode|locale|layoutDirection"
             android:exported="true"
             android:screenOrientation="portrait">
             <intent-filter>

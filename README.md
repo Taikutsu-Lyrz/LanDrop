@@ -1,6 +1,6 @@
 # LanDrop
 
-### Experimental Quick Share receiving on Windows
+### Experimental Quick Share on Windows
 
 LanDrop for Windows and the WinLook pill can receive files sent from Android's
 built-in Quick Share menu over the same Wi-Fi. The prototype uses a separate Python environment
@@ -24,7 +24,13 @@ screens before accepting. Files go into a per-transfer folder under
 The prototype announces itself over mDNS on the PC's default IPv4 interface
 and listens on TCP port 53318. Windows Firewall must permit the receiver on the
 private network. Discovery depends on the phone and Wi-Fi network. The
-prototype covers file receiving over Wi-Fi.
+prototype supports receiving and sending individual files over Wi-Fi.
+To send from Windows, open **Quick Share → Receive** on the phone and keep its
+screen unlocked. In LanDrop, choose files and select the phone in **Nearby
+devices** on the Send tab. In WinLook, drop files on the pill and choose the
+Quick Share device. If the phone is discoverable in LanDrop on the same
+network, its LanDrop name can label an anonymous Quick Share broadcast.
+Otherwise anonymous phones appear as **Nearby phone**.
 
 In LanDrop for Android, select one or more files and tap **Share with Quick
 Share**. Choose **Quick Share** from Android's share menu. Android handles

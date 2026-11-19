@@ -74,8 +74,10 @@
     AppSettings,
     IncomingTransferOffer,
     LocalAdapter,
+    NearbyDevice,
     PeerDevice,
     PlatformCapabilities,
+    QuickShareDevice,
     RemoteAccessStatus,
     SendDraft,
     TransferSummary
@@ -227,9 +229,22 @@
     incomingOffer: QuickShareOffer | null;
     transfer: { displayName: string; progressPct: number } | null;
     outcome: { id: string; completed: boolean } | null;
+    outgoing: {
+      status: string;
+      progressPct: number;
+      displayName: string;
+      peerName: string;
+      verificationCode: string;
+      detail: string;
+    } | null;
   };
   let quickShareConfigured = false;
   let quickShare: QuickShareSnapshot | null = null;
+  let quickShareDevices: QuickShareDevice[] = [];
+  let quickShareStarting = false;
+  let quickShareSendError = "";
+  $: quickShareSendBusy = quickShareStarting ||
+    ["scanning", "awaiting_accept", "transferring"].includes(quickShare?.outgoing?.status ?? "");
   let quickShareResponding = false;
   let quickShareError = "";
   let quickShareAnsweredId = "";
@@ -270,14 +285,19 @@
   let platformCapabilities: PlatformCapabilities | null = null;
   let appLanguage: AppLanguage = getInitialLanguage();
 
+  $: nearbyDevices = [
+    ...devices,
+    ...quickShareDevices.map((device) => ({ ...device, deviceId: device.id, deviceKind: device.kind }))
+  ] satisfies NearbyDevice[];
   $: selectedDevice =
-    devices.find((device) => device.deviceId === selectedDeviceId) ?? null;
+    nearbyDevices.find((device) => device.deviceId === selectedDeviceId) ?? null;
+  $: selectedQuickShare = selectedDevice !== null && "source" in selectedDevice;
   $: receiveEnabled = settings?.receiveEnabled ?? false;
   $: recentTransfers = transfers.slice(0, 6);
   $: stagedItems = sendDraft?.topLevelItems.slice(0, 6) ?? [];
   $: pairCodeDigits = pairCodeInput.trim();
   $: pairCodeInvalid =
-    !!selectedDevice &&
+    !!selectedDevice && "requiresPairCode" in selectedDevice &&
     (selectedDevice.requiresPairCode
       ? pairCodeDigits.length !== 6
       : pairCodeDigits.length > 0 && pairCodeDigits.length !== 6);
@@ -297,7 +317,9 @@
 
     async function pollQuickShare() {
       try {
-        const result = await invoke<{ snapshot: QuickShareSnapshot | null } | null>("get_quick_share_snapshot");
+        const result = await invoke<{ snapshot: QuickShareSnapshot | null; devices: QuickShareDevice[] } | null>(
+          "get_quick_share_snapshot", { discover: currentView === "send" }
+        );
         if (!mounted || !result) return;
         quickShareConfigured = true;
         const offer = result.snapshot?.incomingOffer;
@@ -306,9 +328,15 @@
           currentView = "receive";
         }
         quickShare = result.snapshot;
+        quickShareDevices = result.devices;
+        if (currentView === "send" && !devices.some((device) => device.deviceId === selectedDeviceId)
+          && !quickShareDevices.some((device) => device.id === selectedDeviceId)) {
+          selectedDeviceId = devices[0]?.deviceId ?? quickShareDevices[0]?.id ?? null;
+        }
       } catch {
         if (!mounted || !quickShareConfigured) return;
         quickShare = null;
+        quickShareDevices = [];
       }
       quickShareTimer = window.setTimeout(pollQuickShare, 1000);
     }
@@ -732,6 +760,10 @@
     if (!selectedDevice || !sendDraft || sendingOffer) {
       return;
     }
+    if ("source" in selectedDevice) {
+      await sendQuickShare(selectedDevice.deviceId);
+      return;
+    }
 
     sendingOffer = true;
 
@@ -823,6 +855,19 @@
       }
     } finally {
       quickShareResponding = false;
+    }
+  }
+
+  async function sendQuickShare(deviceId: string) {
+    if (quickShareSendBusy || !sendDraft || sendDraft.containsFolders) return;
+    quickShareStarting = true;
+    quickShareSendError = "";
+    try {
+      await invoke("send_staged_quick_share", { deviceId });
+    } catch (error) {
+      quickShareSendError = unwrapError(error, "Could not start the Quick Share transfer.");
+    } finally {
+      quickShareStarting = false;
     }
   }
 
@@ -1240,9 +1285,9 @@
 
     const selectedStillExists = devices.some(
       (device) => device.deviceId === selectedDeviceId
-    );
+    ) || quickShareDevices.some((device) => device.id === selectedDeviceId);
     if (!selectedStillExists) {
-      selectedDeviceId = devices[0]?.deviceId ?? null;
+      selectedDeviceId = devices[0]?.deviceId ?? quickShareDevices[0]?.id ?? null;
     }
 
     if (
@@ -1510,10 +1555,13 @@
             </div>
           </div>
           <DeviceList
-            {devices}
+            devices={nearbyDevices}
             activeDeviceId={selectedDeviceId}
             on:select={(event) => selectDevice(event.detail)}
           />
+          {#if quickShareConfigured && quickShareDevices.length === 0}
+            <p class="small-note">On your phone, open Quick Share → Receive on the same Wi-Fi.</p>
+          {/if}
         </section>
 
         <section class="two-column">
@@ -1530,7 +1578,23 @@
                 </p>
               </div>
             </div>
-
+            {#if quickShareSendError}
+              <p role="alert">{quickShareSendError}</p>
+            {:else if quickShare?.outgoing}
+              {@const transfer = quickShare.outgoing}
+              {#if transfer.status === "awaiting_accept"}
+                <p role="status">Match code <strong>{transfer.verificationCode}</strong> and accept on the receiving device.</p>
+              {:else if transfer.status === "scanning"}
+                <p role="status">Preparing {transfer.displayName}…</p>
+              {:else if transfer.status === "transferring"}
+                <p role="status">Sending {transfer.displayName} · {transfer.progressPct}%</p>
+                <div class="progress-track"><span style:width={`${transfer.progressPct}%`}></span></div>
+              {:else if transfer.status === "completed"}
+                <p role="status">Sent to {transfer.peerName}.</p>
+              {:else}
+                <p role="alert">{transfer.detail || "Quick Share transfer failed."}</p>
+              {/if}
+            {/if}
             {#if loading}
               <div class="empty-state">Loading...</div>
             {:else if !sendDraft}
@@ -1548,7 +1612,7 @@
                   <span>{sendDraft.rootCount} selected item{sendDraft.rootCount === 1 ? "" : "s"}</span>
                 </div>
 
-                {#if selectedDevice}
+                {#if selectedDevice && "requiresPairCode" in selectedDevice}
                   <label class="field-block">
                     <span>{selectedDevice.requiresPairCode ? "Pair code required" : "Pair code if required"}</span>
                     <input
@@ -1564,6 +1628,9 @@
                       <span class="field-hint warning-text">Use exactly 6 digits.</span>
                     {/if}
                   </label>
+                {/if}
+                {#if selectedQuickShare && sendDraft.containsFolders}
+                  <p class="small-note">Select individual files to send with Quick Share.</p>
                 {/if}
 
                 <div class="preview-list">
@@ -1590,10 +1657,11 @@
 
                 <button
                   class="primary-button"
-                  disabled={!selectedDevice || !sendDraft || sendingOffer || pairCodeInvalid}
+                  disabled={!selectedDevice || sendingOffer || pairCodeInvalid ||
+                    (selectedQuickShare && (quickShareSendBusy || sendDraft.containsFolders))}
                   on:click={handleSendOffer}
                 >
-                  {sendingOffer ? "Sending..." : selectedDevice ? `Send to ${selectedDevice.name}` : "Select a device"}
+                  {sendingOffer || (selectedQuickShare && quickShareSendBusy) ? "Sending..." : selectedDevice ? `Send to ${selectedDevice.name}` : "Select a device"}
                 </button>
               </div>
             {/if}

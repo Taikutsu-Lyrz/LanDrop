@@ -43,10 +43,23 @@ class AppLocalizationTest {
         assertEquals("12 Geräte", translations.translate("Trusted devices: 12"))
     }
 
+    @Test fun systemLanguageMatchesRegionalVariantsAndPreferredOrder() {
+        assertEquals(AppLanguage.Portuguese, resolveAppLanguage(AppLanguage.System, listOf("pt-BR")))
+        assertEquals(AppLanguage.Spanish, resolveAppLanguage(AppLanguage.System, listOf("fr-FR", "es-MX")))
+        assertEquals(AppLanguage.Dari, resolveAppLanguage(AppLanguage.System, listOf("fa-AF")))
+        assertEquals(AppLanguage.Dari, resolveAppLanguage(AppLanguage.System, listOf("prs-AF")))
+        assertEquals(AppLanguage.Japanese, resolveAppLanguage(AppLanguage.System, listOf("ja-JP", "en-US")))
+    }
+    @Test fun unsupportedSystemLanguageFallsBackButManualChoiceWins() {
+        assertEquals(AppLanguage.English, resolveAppLanguage(AppLanguage.System, listOf("de-DE")))
+        assertEquals(AppLanguage.English, resolveAppLanguage(AppLanguage.System, emptyList()))
+        assertEquals(AppLanguage.Turkish, resolveAppLanguage(AppLanguage.Turkish, listOf("ja-JP")))
+    }
+
     @Test fun savedLanguageNamesRemainCompatible() {
         assertEquals(AppLanguage.English, AppLanguage.valueOf("English"))
         assertEquals(AppLanguage.Dari, AppLanguage.valueOf("Dari"))
-        assertEquals(listOf("en", "prs-AF", "ja", "es", "tr", "pt"), AppLanguage.entries.map { it.localeTag })
+        assertEquals(listOf("en", "prs-AF", "ja", "es", "tr", "pt"), AppLanguage.entries.filter { it != AppLanguage.System }.map { it.localeTag })
         assertEquals(listOf(AppLanguage.Dari), AppLanguage.entries.filter { it.rtl })
     }
 }

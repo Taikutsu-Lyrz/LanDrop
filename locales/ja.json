@@ -168,7 +168,11 @@
     "Remote computer": "リモートPC",
     "Pair code required or invalid.": "ペアリングコードが必要、または無効です。",
     "Transfer canceled by user.": "ユーザーが転送をキャンセルしました。",
-    "Busy": "使用中"
+    "Busy": "使用中",
+    "Back": "戻る",
+    "Finish setup": "設定を完了",
+    "System default": "システムの既定",
+    "Follow device theme": "端末のテーマに合わせる"
   },
   "desktop": {
     "Fast local file transfer for Windows, built with Tauri and Rust.": "TauriとRustによるWindows向け高速ローカルファイル転送。",

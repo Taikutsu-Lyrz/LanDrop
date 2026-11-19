@@ -49,6 +49,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -74,12 +76,14 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.items
@@ -322,6 +326,7 @@ private enum class QuickSaveMode {
 }
 
 private enum class ThemeMode {
+    System,
     Dark,
     Oled,
     Light
@@ -365,24 +370,31 @@ private fun LanDropRoot() {
         mutableStateOf(
             runCatching {
                 AppLanguage.valueOf(
-                    prefs.getString("app_language", AppLanguage.English.name)
-                        ?: AppLanguage.English.name
+                    prefs.getString("app_language", AppLanguage.System.name)
+                        ?: AppLanguage.System.name
                 )
-            }.getOrDefault(AppLanguage.English)
+            }.getOrDefault(AppLanguage.System)
         )
     }
-    val appTranslations = remember(appLanguage) { loadAppTranslations(context, appLanguage) }
+    val configuration = LocalConfiguration.current
+    val systemLanguages = configuration.locales.toLanguageTags().split(',')
+    val resolvedLanguage = resolveAppLanguage(appLanguage, systemLanguages)
+    val appTranslations = remember(resolvedLanguage) { loadAppTranslations(context, resolvedLanguage) }
     var themeMode by remember {
         mutableStateOf(
             runCatching {
-                ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.Dark.name) ?: ThemeMode.Dark.name)
-            }.getOrDefault(ThemeMode.Dark)
+                ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.System.name) ?: ThemeMode.System.name)
+            }.getOrDefault(ThemeMode.System)
         )
     }
-    DisposableEffect(themeMode) {
+    val systemDark = isSystemInDarkTheme()
+    val resolvedTheme = if (themeMode == ThemeMode.System) {
+        if (systemDark) ThemeMode.Dark else ThemeMode.Light
+    } else themeMode
+    DisposableEffect(resolvedTheme) {
         val activity = context as? Activity
-        when (themeMode) {
-            ThemeMode.Dark -> {
+        when (resolvedTheme) {
+            ThemeMode.System, ThemeMode.Dark -> {
                 activity?.window?.statusBarColor = android.graphics.Color.rgb(7, 16, 18)
                 activity?.window?.navigationBarColor = android.graphics.Color.rgb(16, 27, 30)
             }
@@ -398,15 +410,15 @@ private fun LanDropRoot() {
         onDispose { }
     }
     CompositionLocalProvider(
-        LocalAppLanguage provides appLanguage,
+        LocalAppLanguage provides resolvedLanguage,
         LocalAppTranslations provides appTranslations,
-        LocalLayoutDirection provides if (appLanguage.rtl) {
+        LocalLayoutDirection provides if (resolvedLanguage.rtl) {
             LayoutDirection.Rtl
         } else {
             LayoutDirection.Ltr
         }
     ) {
-        LanDropTheme(themeMode = themeMode) {
+        LanDropTheme(themeMode = resolvedTheme) {
             LanDropApp(
                 themeMode = themeMode,
                 appLanguage = appLanguage,
@@ -426,7 +438,7 @@ private fun LanDropRoot() {
 @Composable
 private fun LanDropTheme(themeMode: ThemeMode, content: @Composable () -> Unit) {
     val colors = when (themeMode) {
-        ThemeMode.Dark -> darkColorScheme(
+        ThemeMode.System, ThemeMode.Dark -> darkColorScheme(
             background = Color(0xFF071012),
             surface = Color(0xFF101B1E),
             surfaceVariant = Color(0xFF18272B),
@@ -1207,6 +1219,8 @@ private fun LanDropApp(
     }
     if (!onboardingComplete) {
         OnboardingScreen(
+            themeMode = themeMode,
+            onThemeModeChange = onThemeModeChange,
             language = appLanguage,
             onLanguageChange = onAppLanguageChange,
             saveFolderName = receiveSaveTreeUri?.let(::describeTreeUri),
@@ -3702,6 +3716,8 @@ private fun BrandMark() {
 @Composable
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private fun OnboardingScreen(
+    themeMode: ThemeMode,
+    onThemeModeChange: (ThemeMode) -> Unit,
     language: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
     saveFolderName: String?,
@@ -3709,135 +3725,146 @@ private fun OnboardingScreen(
     onChooseSaveFolder: () -> Unit,
     onComplete: () -> Unit
 ) {
-    var page by remember { mutableStateOf(0) }
-    val pages = listOf(
-        Triple(
-            "Welcome to LanDrop",
-            "Share files between your devices. Choose your language, connect, and start transferring.",
-            Icons.Rounded.Send
-        ),
-        Triple(
-            "Local transfer",
-            "LanDrop sends files directly over your local network. No account, cloud, or mobile data is needed.",
-            Icons.Rounded.CompareArrows
-        ),
-        Triple(
-            "File access",
-            "Android's file picker gives LanDrop access only to the files and folders you choose.",
-            Icons.Rounded.Description
-        ),
-        Triple(
-            "Choose what to share",
-            "Select files or folders with Android's file picker. LanDrop streams them directly without ZIP archives or temporary copies.",
-            Icons.Rounded.Security
-        ),
-        Triple(
-            "Choose a save folder",
-            "Select where incoming files will be saved. You can change this folder later on the Receive screen.",
-            Icons.Rounded.Folder
-        )
-    )
-    val heroScale by animateFloatAsState(
-        targetValue = if (page == pages.lastIndex) 1.08f else 1f,
-        animationSpec = spring(),
-        label = "onboardingHeroScale"
-    )
+    var page by rememberSaveable { mutableStateOf(0) }
+    val titles = listOf("Welcome to LanDrop", "Theme and language", "About LanDrop", "Choose a save folder")
+    val icons = listOf(Icons.Rounded.Send, Icons.Rounded.Palette, Icons.Rounded.CompareArrows, Icons.Rounded.Folder)
+    BackHandler(enabled = page > 0) { page -= 1 }
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
-    ) {
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 24.dp, vertical = 28.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("LanDrop", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Text("LanDrop", fontSize = 24.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
             AnimatedContent(
                 targetState = page,
-                modifier = Modifier.weight(1f).padding(vertical = 20.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 16.dp),
+                transitionSpec = {
+                    val travel = if (targetState > initialState) direction else -direction
+                    (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { travel * 48 }) togetherWith
+                        (fadeOut(tween(150)) + slideOutHorizontally(tween(220)) { -travel * 48 })
+                },
                 label = "onboardingPage"
             ) { targetPage ->
-                val animatedPage = pages[targetPage]
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(18.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier
-                            .size(88.dp)
-                            .scale(heroScale),
-                        shape = RoundedCornerShape(30.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                animatedPage.third,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(42.dp)
-                            )
-                        }
-                    }
-                    Text(animatedPage.first, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        animatedPage.second,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 16.sp,
-                        lineHeight = 23.sp
-                    )
-                    if (targetPage == 0) {
-                        LanguageControl(language = language, onLanguageChange = onLanguageChange)
-                    }
-                    if (targetPage == pages.lastIndex) {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            shape = RoundedCornerShape(22.dp)
+                        Surface(
+                            modifier = Modifier.size(88.dp), shape = RoundedCornerShape(30.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text("Save incoming files", fontWeight = FontWeight.Bold)
-                                Text(
-                                    "Android grants LanDrop access only to the receive folder you select.",
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(icons[targetPage], contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(42.dp))
+                            }
+                        }
+                        Text(titles[targetPage], fontSize = 30.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                        when (targetPage) {
+                            0 -> Text(
+                                "Share files between your devices. Choose your language, connect, and start transferring.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp,
+                                lineHeight = 24.sp, textAlign = TextAlign.Center
+                            )
+                            1 -> {
+                                Text("Language", fontWeight = FontWeight.Bold)
+                                Text("Choose the language used by LanDrop.",
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontSize = 14.sp,
-                                    lineHeight = 20.sp
+                                    fontSize = 14.sp, lineHeight = 20.sp, textAlign = TextAlign.Center)
+                                LanguageControl(language = language, onLanguageChange = onLanguageChange)
+                                Text("Theme", fontWeight = FontWeight.Bold)
+                                Text("Choose standard dark, true-black OLED, or light mode.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 14.sp, lineHeight = 20.sp, textAlign = TextAlign.Center)
+                                ThemeModeControl(mode = themeMode, onModeChange = onThemeModeChange)
+                            }
+                            2 -> {
+                                Text(
+                                    "LanDrop sends files directly over your local network. No account, cloud, or mobile data is needed.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp,
+                                    lineHeight = 24.sp, textAlign = TextAlign.Center
                                 )
-                                OutlinedButton(onClick = onChooseSaveFolder, modifier = Modifier.fillMaxWidth()) {
-                                    Icon(Icons.Rounded.Folder, contentDescription = null)
-                                    Spacer(Modifier.size(8.dp))
-                                    Text(saveFolderName ?: "Choose save folder", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "Android's file picker gives LanDrop access only to the files and folders you choose.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp,
+                                    lineHeight = 24.sp, textAlign = TextAlign.Center
+                                )
+                            }
+                            3 -> {
+                                Text(
+                                    "Select where incoming files will be saved. You can change this folder later on the Receive screen.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp,
+                                    lineHeight = 24.sp, textAlign = TextAlign.Center
+                                )
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                    shape = RoundedCornerShape(22.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Text("Save incoming files", fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                                        Text(if (Build.VERSION.SDK_INT >= 29) {
+                                            "Choose Downloads/LanDrop or another folder. An existing LanDrop folder is used directly."
+                                        } else {
+                                            "Choose a folder for incoming files. An existing LanDrop folder is used directly."
+                                        }, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontSize = 14.sp, lineHeight = 20.sp, textAlign = TextAlign.Center)
+                                        OutlinedButton(onClick = onChooseSaveFolder, modifier = Modifier.fillMaxWidth()) {
+                                            Icon(Icons.Rounded.Folder, contentDescription = null)
+                                            Spacer(Modifier.size(8.dp))
+                                            Text(saveFolderName ?: "Choose save folder", maxLines = 3,
+                                                textAlign = TextAlign.Center, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        folderError?.let { Text(it, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center) }
+                                    }
                                 }
-                                folderError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                             }
                         }
                     }
                 }
             }
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    pages.indices.forEach { index ->
-                        AnimatedPageDot(selected = index == page)
-                    }
+            Column(
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    titles.indices.forEach { index -> AnimatedPageDot(selected = index == page) }
                 }
-                Button(
-                    onClick = {
-                        if (page < pages.lastIndex) {
-                            page += 1
-                        } else {
-                            onComplete()
+                Text("${page + 1} / ${titles.size}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                // Recreate pointer/interaction state when the page or layout direction changes.
+                // Each action captures its own page instead of incrementing mutable shared state.
+                val navigationPage = page
+                key(language, LocalLayoutDirection.current, navigationPage) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (navigationPage > 0) {
+                        OutlinedButton(
+                            onClick = { page = navigationPage - 1 },
+                            modifier = Modifier.weight(1f).heightIn(min = 56.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Back", textAlign = TextAlign.Center)
                         }
-                    },
-                    enabled = page < pages.lastIndex || saveFolderName != null,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        if (page < pages.lastIndex) "Next" else "Start using LanDrop"
-                    )
+                    } else {
+                        // Keep Next in its trailing slot while Back is unavailable.
+                        Spacer(Modifier.weight(1f))
+                    }
+                    Button(
+                        onClick = { if (navigationPage < titles.lastIndex) page = navigationPage + 1 else onComplete() },
+                        enabled = navigationPage < titles.lastIndex || saveFolderName != null,
+                        modifier = Modifier.weight(1f).heightIn(min = 56.dp)
+                    ) { Text(if (navigationPage < titles.lastIndex) "Next" else "Finish setup", textAlign = TextAlign.Center) }
+                }
                 }
             }
         }
@@ -5490,12 +5517,15 @@ private fun SettingsScreen(
         }
     }
     val summaryTranslations = LocalAppTranslations.current
-    val themeSummary = summaryTranslations.translate(when (themeMode) { ThemeMode.Dark -> "Dark"; ThemeMode.Oled -> "OLED"; ThemeMode.Light -> "Light" })
+    val themeSummary = summaryTranslations.translate(when (themeMode) { ThemeMode.System -> "System default"; ThemeMode.Dark -> "Dark"; ThemeMode.Oled -> "OLED"; ThemeMode.Light -> "Light" })
     val settingsVersion = remember(layoutContext) {
         layoutContext.packageManager.getPackageInfo(layoutContext.packageName, 0).versionName.orEmpty()
     }
+    val languageSummary = if (appLanguage == AppLanguage.System) {
+        "${summaryTranslations.translate("System default")} (${LocalAppLanguage.current.nativeLabel})"
+    } else appLanguage.nativeLabel
     fun sectionDetails(id: String): String = when (id) {
-        "appearance" -> "$themeSummary • ${appLanguage.nativeLabel}"
+        "appearance" -> "$themeSummary • $languageSummary"
         "remote" -> when {
             remoteConnecting -> "Connecting"
             remotePeer != null -> "Connected to ${remotePeer.name}"
@@ -6434,6 +6464,17 @@ private fun ThemeModeControl(mode: ThemeMode, onModeChange: (ThemeMode) -> Unit)
         ThemeMode.Oled to "OLED",
         ThemeMode.Light to "Light"
     )
+    val systemDark = isSystemInDarkTheme()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SettingsToggleRow(
+            icon = Icons.Rounded.Settings,
+            title = "System default",
+            supporting = "Follow device theme",
+            checked = mode == ThemeMode.System,
+            onCheckedChange = { enabled ->
+                onModeChange(if (enabled) ThemeMode.System else if (systemDark) ThemeMode.Dark else ThemeMode.Light)
+            }
+        )
     // Recreate Material outlines when direction changes; cached paths can retain the old ends.
     key(LocalLayoutDirection.current) {
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -6450,6 +6491,7 @@ private fun ThemeModeControl(mode: ThemeMode, onModeChange: (ThemeMode) -> Unit)
             }
         }
     }
+    }
 }
 
 @Composable
@@ -6459,7 +6501,7 @@ private fun LanguageControl(
 ) {
     var expanded by remember { mutableStateOf(false) }
     OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
-        MaterialText(language.nativeLabel)
+        MaterialText(if (language == AppLanguage.System) localizeAppText("System default") else language.nativeLabel, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
     }
     if (expanded) {
         AlertDialog(
@@ -6476,7 +6518,7 @@ private fun LanguageControl(
                             Row(modifier = Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 androidx.compose.material3.RadioButton(selected = language == option, onClick = null)
                                 Spacer(Modifier.width(12.dp))
-                                MaterialText(option.nativeLabel)
+                                MaterialText(if (option == AppLanguage.System) localizeAppText("System default") else option.nativeLabel)
                             }
                         }
                     }

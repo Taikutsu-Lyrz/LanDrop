@@ -1,4 +1,4 @@
-"""Headless, opt-in Quick Share receiver. JSON control stays on stdio."""
+"""Headless Quick Share for Windows. JSON control stays on stdio."""
 
 import asyncio
 import contextlib
@@ -11,8 +11,9 @@ import time
 import uuid
 from pathlib import Path
 
-from multidrop.backends.quickshare import frames, inbound
-from multidrop.backends.quickshare.mdns import MdnsPublisher, default_address
+from multidrop.backends.quickshare import frames, inbound, outbound
+from multidrop.backends.quickshare.mdns import MdnsPublisher, browse, default_address
+from multidrop.core import TransferError
 
 
 class Receiver:
@@ -26,6 +27,117 @@ class Receiver:
         self.decision = None
         self.active = None
         self.outcome = None
+        self.scan = None
+        self.scan_started = float("-inf")
+        self.peers = {}
+        self.jobs = {}
+        self.sender = None
+
+    async def discover(self):
+        address = default_address()
+        peers = await browse(2, addresses=[address], exclude_endpoint=self.endpoint)
+        now = time.monotonic()
+        self.peers = {
+            f"quick-peer-{peer.endpoint_id}": (peer, now)
+            for peer in peers
+        }
+
+    def devices(self):
+        now = time.monotonic()
+        if (not self.scan or self.scan.done()) and now - self.scan_started >= 3:
+            self.scan_started = now
+            self.scan = asyncio.create_task(self.refresh_devices())
+        devices = []
+        for key, (peer, found_at) in self.peers.items():
+            if now - found_at > 10:
+                continue
+            kind = frames.DEVICE_TYPE_NAMES.get(peer.info.device_type, "unknown")
+            name = peer.info.name or f"Nearby {kind if kind != 'unknown' else 'device'}"
+            devices.append({
+                "id": key, "name": name[:128], "kind": kind, "source": "quickShare",
+                "anonymous": not peer.info.name, "ip": peer.address, "port": peer.port,
+            })
+        return sorted(devices, key=lambda device: device["name"].casefold())
+
+    async def refresh_devices(self):
+        try:
+            await self.discover()
+        except (OSError, ValueError):
+            return
+
+    def start_send(self, request):
+        if self.sender and not self.sender.done():
+            return {"error": "A Quick Share send is already in progress"}
+        entry = self.peers.get(request.get("deviceId"))
+        if entry is None or time.monotonic() - entry[1] > 10:
+            return {"error": "This Quick Share device left Receive mode. Refresh and try again."}
+        paths = [Path(path) for path in request.get("paths", [])]
+        if not paths or len(paths) > 128 or not all(path.is_absolute() for path in paths):
+            return {"error": "Choose up to 128 local files for Quick Share"}
+        transfer_id = "quick-send-" + uuid.uuid4().hex
+        peer = entry[0]
+        job = {
+            "transferId": transfer_id,
+            "direction": "outgoing",
+            "peerName": peer.info.name or "Nearby device",
+            "displayName": paths[0].name[:255],
+            "status": "scanning",
+            "progressPct": 0,
+            "verificationCode": "",
+            "detail": "",
+        }
+        if len(self.jobs) >= 12:
+            del self.jobs[next(iter(self.jobs))]
+        self.jobs[transfer_id] = job
+        self.sender = asyncio.create_task(self.send(peer, paths, job))
+        return {"transferId": transfer_id}
+
+    async def send(self, peer, paths, job):
+        sent = 0
+        size_by_name = {}
+
+        def collect():
+            entries = []
+            for index, path in enumerate(paths):
+                if path.is_symlink() or not path.is_file():
+                    raise TransferError("Quick Share sends individual files. Select files to continue.")
+                # Distinct file names make progress unambiguous even when two
+                # files were picked from different folders with the same name.
+                name = path.name
+                if name in size_by_name:
+                    name = f"{path.stem} ({index + 1}){path.suffix}"
+                    while name in size_by_name:
+                        name = f"_{name}"
+                size_by_name[name] = path.stat().st_size
+                entries.append((path, name))
+            return entries
+
+        def event(name, details):
+            nonlocal sent
+            if name == "pin":
+                job["verificationCode"] = details["pin"]
+            elif name == "waiting":
+                job["status"] = "awaiting_accept"
+            elif name in ("progress", "file_sent"):
+                if name == "file_sent":
+                    sent += size_by_name[details["file"]]
+                job["status"] = "transferring"
+                job["progressPct"] = min(100, 100 * (sent + details.get("done", 0)) // max(1, total))
+
+        try:
+            entries = await asyncio.to_thread(collect)
+            total = sum(size_by_name.values())
+            await outbound.send(peer.address, peer.port, our_name=self.device_name,
+                                entries=entries, on_event=event)
+        except (TransferError, OSError, ValueError) as error:
+            status = "rejected" if str(error) == "rejected by receiver" else "failed"
+            job.update(status=status, detail=str(error))
+        else:
+            job.update(status="completed", progressPct=100)
+
+    @property
+    def device_name(self):
+        return socket.gethostname()[:40] + " (LanDrop)"
 
     async def set_visible(self, visible):
         if not visible and self.decision and not self.decision.done():
@@ -45,8 +157,7 @@ class Receiver:
             publisher = MdnsPublisher([address])
             server = await asyncio.start_server(self.receive, address, frames.DEFAULT_PORT)
             try:
-                name = socket.gethostname()[:40] + " (LanDrop)"
-                info = frames.EndpointInfo(name, frames.DEVICE_LAPTOP)
+                info = frames.EndpointInfo(self.device_name, frames.DEVICE_LAPTOP)
                 await publisher.start(self.endpoint, server.sockets[0].getsockname()[1], info)
             except Exception:
                 server.close()
@@ -140,16 +251,26 @@ class Receiver:
                     destination.rmdir()
 
     async def command(self, request):
-        if request["action"] == "snapshot":
+        action = request["action"]
+        if action == "snapshot":
             await self.set_visible(request["visible"])
             return {
-                "deviceName": socket.gethostname()[:40] + " (LanDrop)",
+                "deviceName": self.device_name,
                 "discoverable": self.publisher is not None,
                 "incomingOffer": self.offer,
                 "receiveFolder": str(self.folder),
                 "transfer": self.active,
                 "outcome": self.outcome,
+                "outgoing": next(reversed(self.jobs.values()), None),
             }
+        if action == "devices":
+            return {"devices": self.devices()}
+        if action == "send":
+            return self.start_send(request)
+        if action == "sendStatus":
+            return self.jobs.get(request["transferId"], {"error": "Transfer is no longer available"})
+        if action != "respond":
+            return {"error": "Unknown Quick Share request"}
         if (self.offer is None or self.decision.done()
             or self.offer["transferId"] != request.get("transferId")):
             return {"error": "This Quick Share request has expired"}
@@ -174,9 +295,10 @@ async def main():
             print(json.dumps(result, ensure_ascii=True), flush=True)
     finally:
         await receiver.set_visible(False)
-        if receiver.session:
-            receiver.session.cancel()
-            await asyncio.gather(receiver.session, return_exceptions=True)
+        tasks = [task for task in (receiver.session, receiver.sender, receiver.scan) if task]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":

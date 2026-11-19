@@ -168,7 +168,11 @@
     "Remote computer": "رایانهٔ از راه دور",
     "Pair code required or invalid.": "کد جفت‌سازی لازم است یا اعتبار ندارد.",
     "Transfer canceled by user.": "انتقال توسط کاربر لغو شد.",
-    "Busy": "مشغول"
+    "Busy": "مشغول",
+    "Back": "بازگشت",
+    "Finish setup": "پایان راه‌اندازی",
+    "System default": "پیش‌فرض سیستم",
+    "Follow device theme": "پیروی از پوستهٔ دستگاه"
   },
   "android": {
     "Scan the QR code shown by the receiving computer.": "کد QR نمایش‌داده‌شده در رایانهٔ گیرنده را اسکن کنید.",

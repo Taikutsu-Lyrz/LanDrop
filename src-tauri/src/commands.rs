@@ -18,20 +18,50 @@ pub async fn get_app_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
 }
 
 #[tauri::command]
-pub async fn get_quick_share_snapshot(app: AppHandle) -> Option<serde_json::Value> {
+pub async fn get_quick_share_snapshot(app: AppHandle, discover: Option<bool>) -> Option<serde_json::Value> {
     #[cfg(windows)]
     {
         use tauri::Manager;
         let receiver = app.state::<crate::quick_share::QuickShareState>();
         let mut receiver = receiver.lock().await;
         let state = app.state::<AppState>();
-        let snapshot = receiver.as_mut()?.snapshot(state.receive_enabled().await, &state).await;
-        Some(serde_json::json!({ "snapshot": snapshot }))
+        let receiver = receiver.as_mut()?;
+        let devices = if discover == Some(true) {
+            receiver.devices(&state).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let snapshot = receiver.snapshot(state.receive_enabled().await, &state).await;
+        Some(serde_json::json!({ "snapshot": snapshot, "devices": devices }))
     }
     #[cfg(not(windows))]
     {
-        let _ = app;
+        let _ = (app, discover);
         None
+    }
+}
+
+#[tauri::command]
+pub async fn send_staged_quick_share(app: AppHandle, device_id: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        let draft = state.send_draft().await.ok_or("Choose files to send")?;
+        if draft.contains_folders {
+            return Err("Quick Share sends individual files. Select files to continue.".into());
+        }
+        let paths = draft.source_paths.into_iter().map(PathBuf::from).collect();
+        let receiver = app.state::<crate::quick_share::QuickShareState>();
+        let mut receiver = receiver.lock().await;
+        receiver.as_mut().ok_or("Quick Share is unavailable")?
+            .start_send(&device_id, paths).await?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, device_id);
+        Err("Quick Share sending is available on Windows".into())
     }
 }
 

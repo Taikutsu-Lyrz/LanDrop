@@ -1,18 +1,18 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
   import Icon from "./Icon.svelte";
-  import type { PeerDevice } from "../api/types";
+  import type { NearbyDevice } from "../api/types";
   import { formatAdapterKind, formatRelativeTime } from "../utils/format";
 
-  export let devices: PeerDevice[] = [];
+  export let devices: NearbyDevice[] = [];
   export let activeDeviceId: string | null = null;
 
   const dispatch = createEventDispatcher<{ select: string }>();
 
   type DeviceIconName = "desktop" | "laptop" | "phone" | "tablet";
 
-  function availabilityLabel(device: PeerDevice) {
-    switch (device.availability) {
+  function availabilityLabel(device: NearbyDevice) {
+    switch ("availability" in device ? device.availability : "available") {
       case "busy":
         return "Busy";
       case "receive_disabled":
@@ -24,8 +24,8 @@
     }
   }
 
-  function availabilityTone(device: PeerDevice) {
-    switch (device.availability) {
+  function availabilityTone(device: NearbyDevice) {
+    switch ("availability" in device ? device.availability : "available") {
       case "busy":
         return "warning";
       case "receive_disabled":
@@ -37,7 +37,7 @@
     }
   }
 
-  function deviceIconName(device: PeerDevice): DeviceIconName {
+  function deviceIconName(device: NearbyDevice): DeviceIconName {
     const kind = (device.deviceKind || "").toLowerCase();
     if (kind === "laptop") {
       return "laptop";
@@ -51,7 +51,7 @@
     return "desktop";
   }
 
-  function deviceTypeLabel(device: PeerDevice) {
+  function deviceTypeLabel(device: NearbyDevice) {
     const kind = (device.deviceKind || "").toLowerCase();
     if (kind === "android") {
       return "Android";
@@ -90,11 +90,15 @@
           <div class="device-subtitle">{device.ip}:{device.port}</div>
           <div class="device-tags">
             <span class="mini-pill">{deviceTypeLabel(device)}</span>
-            <span class="mini-pill">{formatAdapterKind(device.adapterKind)}</span>
-            {#if device.requiresPairCode}
-              <span class="mini-pill accent">Pair code</span>
+            {#if "source" in device}
+              <span class="mini-pill">Quick Share</span>
+            {:else}
+              <span class="mini-pill">{formatAdapterKind(device.adapterKind)}</span>
+              {#if device.requiresPairCode}
+                <span class="mini-pill accent">Pair code</span>
+              {/if}
+              <span class="mini-pill">Seen {formatRelativeTime(device.lastSeenMs)}</span>
             {/if}
-            <span class="mini-pill">Seen {formatRelativeTime(device.lastSeenMs)}</span>
           </div>
         </div>
       </button>

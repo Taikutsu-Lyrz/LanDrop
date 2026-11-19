@@ -6,12 +6,28 @@ import androidx.compose.runtime.compositionLocalOf
 import org.json.JSONObject
 
 internal enum class AppLanguage(val nativeLabel: String, val localeTag: String, val rtl: Boolean = false) {
+    System("System default", "system"),
     English("English", "en"),
     Dari("دری", "prs-AF", true),
     Japanese("日本語", "ja"),
     Spanish("Español", "es"),
     Turkish("Türkçe", "tr"),
     Portuguese("Português", "pt")
+}
+
+internal fun resolveAppLanguage(preference: AppLanguage, systemLanguageTags: List<String>): AppLanguage {
+    if (preference != AppLanguage.System) return preference
+    return systemLanguageTags.firstNotNullOfOrNull { tag ->
+        when (tag.substringBefore('-').substringBefore('_').lowercase(java.util.Locale.ROOT)) {
+            "en" -> AppLanguage.English
+            "prs", "fa", "fas", "per" -> AppLanguage.Dari
+            "ja" -> AppLanguage.Japanese
+            "es" -> AppLanguage.Spanish
+            "tr" -> AppLanguage.Turkish
+            "pt" -> AppLanguage.Portuguese
+            else -> null
+        }
+    } ?: AppLanguage.English
 }
 
 internal val LocalAppLanguage = compositionLocalOf { AppLanguage.English }
@@ -73,7 +89,7 @@ internal class AppTranslations private constructor(
 
 internal fun loadAppTranslations(context: Context, language: AppLanguage): AppTranslations {
     val resource = when (language) {
-        AppLanguage.English -> return AppTranslations.Empty
+        AppLanguage.System, AppLanguage.English -> return AppTranslations.Empty
         AppLanguage.Dari -> R.raw.prs_af
         AppLanguage.Japanese -> R.raw.ja
         AppLanguage.Spanish -> R.raw.es

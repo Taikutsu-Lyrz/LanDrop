@@ -168,7 +168,11 @@
     "Remote computer": "Uzak bilgisayar",
     "Pair code required or invalid.": "Eşleştirme kodu gerekli veya geçersiz.",
     "Transfer canceled by user.": "Aktarım kullanıcı tarafından iptal edildi.",
-    "Busy": "Meşgul"
+    "Busy": "Meşgul",
+    "Back": "Geri",
+    "Finish setup": "Kurulumu bitir",
+    "System default": "Sistem varsayılanı",
+    "Follow device theme": "Cihaz temasını kullan"
   },
   "desktop": {
     "Fast local file transfer for Windows, built with Tauri and Rust.": "Tauri ve Rust ile geliştirilmiş Windows için hızlı yerel dosya aktarımı.",

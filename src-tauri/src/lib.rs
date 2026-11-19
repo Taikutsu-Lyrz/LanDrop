@@ -124,6 +124,7 @@ pub fn run() {
             commands::send_staged_offer,
             commands::respond_to_incoming_offer,
             commands::get_quick_share_snapshot,
+            commands::send_staged_quick_share,
             commands::respond_to_quick_share,
             commands::cancel_transfer,
             commands::set_transfer_paused,

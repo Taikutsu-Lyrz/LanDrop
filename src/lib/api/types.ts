@@ -45,6 +45,20 @@ export type PeerDevice = {
   priority: number;
 };
 
+export type QuickShareDevice = {
+  id: string;
+  name: string;
+  kind: string;
+  ip: string;
+  port: number;
+  source: "quickShare";
+};
+
+export type NearbyDevice = PeerDevice | (QuickShareDevice & {
+  deviceId: string;
+  deviceKind: string;
+});
+
 export type LocalAdapterStatus = "active" | "ignored";
 
 export type LocalAdapter = {

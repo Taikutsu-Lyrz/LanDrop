@@ -229,7 +229,11 @@ async fn stop_receiving(
         let snapshot = receiver
             .snapshot(state.receive_enabled().await, state)
             .await;
-        if !snapshot["transfer"].is_null() || !snapshot["incomingOffer"].is_null() {
+        let sending = matches!(
+            snapshot["outgoing"]["status"].as_str(),
+            Some("scanning" | "awaiting_accept" | "transferring")
+        );
+        if sending || !snapshot["transfer"].is_null() || !snapshot["incomingOffer"].is_null() {
             return Err("A Quick Share transfer is active. Try again when it finishes.".into());
         }
         receiver.snapshot(false, state).await;
@@ -262,6 +266,12 @@ async fn process(
                 if let Some(items) = transfers.as_array_mut() {
                     if snapshot["transfer"].is_object() {
                         items.push(snapshot["transfer"].take());
+                    }
+                    if matches!(
+                        snapshot["outgoing"]["status"].as_str(),
+                        Some("awaiting_accept" | "transferring")
+                    ) {
+                        items.push(snapshot["outgoing"].take());
                     }
                 }
                 if !snapshot["incomingOffer"].is_null() {
@@ -326,7 +336,7 @@ async fn process(
             if refresh {
                 state.send_discovery_command(DiscoveryCommand::ProbeNow);
             }
-            let peers = state
+            let mut peers = state
                 .peers()
                 .await
                 .into_iter()
@@ -340,13 +350,26 @@ async fn process(
                     })
                 })
                 .collect::<Vec<_>>();
-            Ok(json!({ "devices": peers }))
+            let mut receiver = quick_share.lock().await;
+            if let Some(quick_share) = receiver.as_mut() {
+                peers.extend(quick_share.devices(state).await.unwrap_or_default());
+            }
+            Ok(json!({ "devices": peers, "quickShare": receiver.is_some() }))
         }
         Request::Send {
             device_id,
             paths,
             pair_code,
         } => {
+            if device_id.starts_with("quick-peer-") {
+                return quick_share
+                    .lock()
+                    .await
+                    .as_mut()
+                    .ok_or("Quick Share is unavailable")?
+                    .start_send(&device_id, paths)
+                    .await;
+            }
             let peer = state
                 .peer_by_id(&device_id)
                 .await
@@ -377,6 +400,15 @@ async fn process(
             Ok(json!({ "transferId": transfer.transfer_id }))
         }
         Request::Status { transfer_id } => {
+            if transfer_id.starts_with("quick-send-") {
+                return quick_share
+                    .lock()
+                    .await
+                    .as_mut()
+                    .ok_or("Quick Share is unavailable")?
+                    .send_status(&transfer_id)
+                    .await;
+            }
             let transfer = state
                 .transfer_by_id(&transfer_id)
                 .await

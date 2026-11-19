@@ -2440,6 +2440,8 @@ async fn note_chunk_sent_and_manage_ack_window(
     cancel_flag: &Arc<AtomicBool>,
     pause_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    // The receiver can acknowledge this chunk before the socket is drained.
+    pending.push_back(ack);
     drain_ready_chunk_acks(
         state,
         app,
@@ -2450,7 +2452,6 @@ async fn note_chunk_sent_and_manage_ack_window(
         pause_flag,
     )
     .await?;
-    pending.push_back(ack);
     while pending.len() >= CHUNK_ACK_WINDOW {
         wait_for_next_chunk_ack(
             state,
