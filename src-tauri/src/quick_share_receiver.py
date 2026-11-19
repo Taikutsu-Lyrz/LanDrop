@@ -81,7 +81,12 @@ class Receiver:
                 "source": "quickShare",
                 "verificationCode": pin,
                 "senderName": offer.sender_name[:160],
-                "topLevelItems": [{"name": file.name[:255]} for file in files],
+                "fileCount": len(files),
+                "directoryCount": 0,
+                "topLevelItems": [
+                    {"name": file.name[:255], "kind": "file", "size": file.size}
+                    for file in files
+                ],
                 "totalBytes": offer.total_size,
             }
             try:
@@ -138,6 +143,8 @@ class Receiver:
         if request["action"] == "snapshot":
             await self.set_visible(request["visible"])
             return {
+                "deviceName": socket.gethostname()[:40] + " (LanDrop)",
+                "discoverable": self.publisher is not None,
                 "incomingOffer": self.offer,
                 "receiveFolder": str(self.folder),
                 "transfer": self.active,

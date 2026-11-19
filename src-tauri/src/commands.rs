@@ -18,6 +18,43 @@ pub async fn get_app_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
 }
 
 #[tauri::command]
+pub async fn get_quick_share_snapshot(app: AppHandle) -> Option<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        let receiver = app.state::<crate::quick_share::QuickShareState>();
+        let mut receiver = receiver.lock().await;
+        let state = app.state::<AppState>();
+        let snapshot = receiver.as_mut()?.snapshot(state.receive_enabled().await, &state).await;
+        Some(serde_json::json!({ "snapshot": snapshot }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[tauri::command]
+pub async fn respond_to_quick_share(app: AppHandle, transfer_id: String, accept: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        let receiver = app.state::<crate::quick_share::QuickShareState>();
+        let mut receiver = receiver.lock().await;
+        let state = app.state::<AppState>();
+        receiver.as_mut().ok_or("Quick Share is unavailable")?
+            .respond(&transfer_id, accept, &state).await?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, transfer_id, accept);
+        Err("Quick Share receiving is available on Windows".into())
+    }
+}
+
+#[tauri::command]
 pub async fn get_platform_capabilities() -> Result<PlatformCapabilities, String> {
     Ok(platform_capabilities())
 }

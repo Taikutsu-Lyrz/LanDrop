@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -8,6 +9,7 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
     time::{timeout, Instant},
 };
 
@@ -16,8 +18,10 @@ use crate::app::AppState;
 const MAX_REPLY: u64 = 256 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+pub type QuickShareState = Arc<Mutex<Option<QuickShare>>>;
+
 pub struct QuickShare {
-    python: Option<PathBuf>,
+    python: PathBuf,
     folder: PathBuf,
     child: Option<Receiver>,
     retry_at: Instant,
@@ -25,28 +29,25 @@ pub struct QuickShare {
 }
 
 impl QuickShare {
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn configured(folder: PathBuf) -> Option<Self> {
         let python = std::env::var_os("LANDROP_QUICK_SHARE_PYTHON")
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
-        Self {
+            .filter(|path| path.is_absolute())?;
+        Some(Self {
             python,
             folder: folder.join("LanDrop Quick Share"),
             child: None,
             retry_at: Instant::now(),
             last_outcome: String::new(),
-        }
+        })
     }
 
     pub async fn snapshot(&mut self, visible: bool, state: &AppState) -> Value {
         if self.child.is_none() && (!visible || Instant::now() < self.retry_at) {
             return Value::Null;
         }
-        let Some(python) = self.python.as_ref() else {
-            return Value::Null;
-        };
         if self.child.is_none() {
-            match Receiver::start(python, &self.folder) {
+            match Receiver::start(&self.python, &self.folder) {
                 Ok(child) => self.child = Some(child),
                 Err(error) => {
                     self.retry_at = Instant::now() + Duration::from_secs(15);
@@ -76,7 +77,15 @@ impl QuickShare {
         snapshot
     }
 
-    pub async fn respond(&mut self, transfer_id: &str, accept: bool) -> Result<Value, String> {
+    pub async fn respond(
+        &mut self,
+        transfer_id: &str,
+        accept: bool,
+        state: &AppState,
+    ) -> Result<Value, String> {
+        if accept && !state.receive_enabled().await {
+            return Err("Receiving is paused".into());
+        }
         self.query(json!({
             "action": "respond", "transferId": transfer_id, "accept": accept
         }))

@@ -218,6 +218,23 @@
   let settings: AppSettings | null = null;
   let selectedDeviceId: string | null = null;
   let incomingOffer: IncomingTransferOffer | null = null;
+  type QuickShareOffer = Pick<IncomingTransferOffer, "transferId" | "senderName" | "totalBytes" | "fileCount" | "directoryCount" | "topLevelItems"> & {
+    verificationCode: string;
+  };
+  type QuickShareSnapshot = {
+    deviceName: string;
+    discoverable: boolean;
+    incomingOffer: QuickShareOffer | null;
+    transfer: { displayName: string; progressPct: number } | null;
+    outcome: { id: string; completed: boolean } | null;
+  };
+  let quickShareConfigured = false;
+  let quickShare: QuickShareSnapshot | null = null;
+  let quickShareResponding = false;
+  let quickShareError = "";
+  let quickShareAnsweredId = "";
+  $: quickShareOffer = quickShare?.incomingOffer?.transferId !== quickShareAnsweredId
+    ? quickShare?.incomingOffer : null;
   let currentView: ViewMode = "send";
   let loading = true;
   let refreshing = false;
@@ -274,7 +291,28 @@
   onMount(() => {
     let unlisteners: Array<() => void> = [];
     let refreshTimer: number | undefined;
+    let quickShareTimer: number | undefined;
+    let mounted = true;
     const stopI18n = initializeI18n(appLanguage);
+
+    async function pollQuickShare() {
+      try {
+        const result = await invoke<{ snapshot: QuickShareSnapshot | null } | null>("get_quick_share_snapshot");
+        if (!mounted || !result) return;
+        quickShareConfigured = true;
+        const offer = result.snapshot?.incomingOffer;
+        if (offer && offer.transferId !== quickShare?.incomingOffer?.transferId) {
+          quickShareError = "";
+          currentView = "receive";
+        }
+        quickShare = result.snapshot;
+      } catch {
+        if (!mounted || !quickShareConfigured) return;
+        quickShare = null;
+      }
+      quickShareTimer = window.setTimeout(pollQuickShare, 1000);
+    }
+    void pollQuickShare();
 
     void initialize().then(() => {
       void refreshDirectWifiSummary();
@@ -353,6 +391,8 @@
     });
 
     return () => {
+      mounted = false;
+      if (quickShareTimer !== undefined) window.clearTimeout(quickShareTimer);
       if (refreshTimer) {
         window.clearInterval(refreshTimer);
       }
@@ -766,6 +806,23 @@
       }
     } finally {
       respondingToIncoming = false;
+    }
+  }
+
+  async function answerQuickShare(accept: boolean) {
+    if (!quickShareOffer || quickShareResponding) return;
+    const transferId = quickShareOffer.transferId;
+    quickShareResponding = true;
+    quickShareError = "";
+    try {
+      await invoke("respond_to_quick_share", { transferId, accept });
+      quickShareAnsweredId = transferId;
+    } catch (error) {
+      if (quickShareOffer?.transferId === transferId) {
+        quickShareError = unwrapError(error, "Could not answer the Quick Share request.");
+      }
+    } finally {
+      quickShareResponding = false;
     }
   }
 
@@ -1656,6 +1713,34 @@
           </div>
         </section>
 
+        {#if quickShareConfigured}
+          <section class="content-card">
+            <div class="section-header">
+              <div>
+                <h2>Quick Share</h2>
+                {#if quickShare?.discoverable}
+                  <p>Choose {quickShare.deviceName} in Quick Share on your Android device.</p>
+                {:else if receiveEnabled}
+                  <p>Waiting for the Quick Share receiver and your Wi-Fi connection.</p>
+                {:else}
+                  <p>Quick Share receiving is paused.</p>
+                {/if}
+              </div>
+            </div>
+            {#if quickShare?.transfer}
+              <div class="transfer-line">
+                <strong>{quickShare.transfer.displayName}</strong>
+                <span>{quickShare.transfer.progressPct}%</span>
+              </div>
+              <div class="progress-track">
+                <span style:width={`${quickShare.transfer.progressPct}%`}></span>
+              </div>
+            {:else if quickShare?.outcome}
+              <p role="status">{quickShare.outcome.completed ? "Saved to Downloads / LanDrop Quick Share." : "Quick Share transfer failed."}</p>
+            {/if}
+          </section>
+        {/if}
+
         <section class="content-card">
           <div class="section-header">
             <div>
@@ -2520,7 +2605,16 @@
   </main>
 </div>
 
-{#if incomingOffer}
+{#if quickShareOffer}
+  <IncomingTransferDialog
+    busy={quickShareResponding}
+    error={quickShareError}
+    offer={quickShareOffer}
+    verificationCode={quickShareOffer.verificationCode}
+    on:accept={() => answerQuickShare(true)}
+    on:reject={() => answerQuickShare(false)}
+  />
+{:else if incomingOffer}
   <IncomingTransferDialog
     busy={respondingToIncoming}
     offer={incomingOffer}

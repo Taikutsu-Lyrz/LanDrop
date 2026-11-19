@@ -1528,6 +1528,13 @@ onJoinWifiDirectQr = { payload ->
                             sendInFlight = sendInFlight,
                             outboundPairCode = outboundPairCode,
                             onPairCodeChange = { outboundPairCode = it.filter(Char::isDigit).take(6) },
+                            onShareFiles = {
+                                runCatching {
+                                    shareFilesWithAndroid(context, pickedItems.map { Uri.parse(it.uri) })
+                                }.onFailure {
+                                    status = "Could not open Android sharing."
+                                }
+                            },
                             onClearSelection = {
                                 pickedItems = emptyList()
                                 status = "Selection cleared."
@@ -4553,6 +4560,7 @@ private fun SendScreen(
     sendInFlight: Boolean,
     outboundPairCode: String,
     onPairCodeChange: (String) -> Unit,
+    onShareFiles: () -> Unit,
     onClearSelection: () -> Unit,
     onRemoveSelected: (PickedItem) -> Unit,
     onPauseSend: () -> Unit,
@@ -4670,6 +4678,7 @@ private fun SendScreen(
             onPairCodeChange = onPairCodeChange,
             onClearSelection = onClearSelection,
             onRemoveSelected = onRemoveSelected,
+            onShareFiles = onShareFiles,
             onSend = onSend
         )
     }
@@ -5046,6 +5055,7 @@ private fun StagedItemsPanel(
     onPairCodeChange: (String) -> Unit,
     onClearSelection: () -> Unit,
     onRemoveSelected: (PickedItem) -> Unit,
+    onShareFiles: () -> Unit,
     onSend: () -> Unit
 ) {
     Card(
@@ -5112,6 +5122,15 @@ private fun StagedItemsPanel(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 13.sp
                 )
+            }
+            if (items.isNotEmpty() && items.all { it.kind == "File" }) {
+                OutlinedButton(
+                    onClick = onShareFiles,
+                    enabled = !sendInFlight,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Share with Quick Share")
+                }
             }
             if (connectedPeer != null) {
                 OutlinedTextField(

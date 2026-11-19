@@ -15,7 +15,7 @@ use crate::{
     app::AppState,
     discovery::service::DiscoveryCommand,
     events,
-    quick_share::QuickShare,
+    quick_share::{QuickShare, QuickShareState},
     transfer,
     types::{Availability, TransferStatus},
 };
@@ -108,13 +108,11 @@ pub fn serve(
     state: AppState,
     app: AppHandle,
     background: bool,
+    quick_share: QuickShareState,
 ) {
     tauri::async_runtime::spawn(async move {
         let slots = Arc::new(Semaphore::new(8));
         let operations = Arc::new(RwLock::new(()));
-        let quick_share = Arc::new(Mutex::new(
-            app.path().download_dir().ok().map(QuickShare::new),
-        ));
         loop {
             if let Err(error) = listener.connect().await {
                 tracing::warn!("WinLook bridge connection: {error}");
@@ -284,13 +282,10 @@ async fn process(
         } => {
             if transfer_id.starts_with("quick-share-") {
                 let mut receiver = quick_share.lock().await;
-                if accept && !state.receive_enabled().await {
-                    return Err("Receiving is paused".into());
-                }
                 return receiver
                     .as_mut()
                     .ok_or("Quick Share is unavailable")?
-                    .respond(&transfer_id, accept)
+                    .respond(&transfer_id, accept, state)
                     .await;
             }
             if accept {

@@ -6,12 +6,12 @@ mod error;
 mod events;
 mod logging;
 mod notifications;
+#[cfg(windows)]
+mod quick_share;
 mod remote;
 mod remote_codec;
 mod transfer;
 mod types;
-#[cfg(windows)]
-mod quick_share;
 mod wifi_direct;
 mod windows_integration;
 #[cfg(windows)]
@@ -71,7 +71,17 @@ pub fn run() {
             state.start_control_server(app.handle().clone());
             state.start_remote_server(app.handle().clone());
             #[cfg(windows)]
-            winlook::serve(bridge, state, app.handle().clone(), background);
+            {
+                let receiver = app
+                    .path()
+                    .download_dir()
+                    .ok()
+                    .and_then(quick_share::QuickShare::configured);
+                let quick_share: quick_share::QuickShareState =
+                    tokio::sync::Mutex::new(receiver).into();
+                app.manage(quick_share.clone());
+                winlook::serve(bridge, state, app.handle().clone(), background, quick_share);
+            }
             if !background {
                 show_main_window(app.handle())?;
             }
@@ -113,6 +123,8 @@ pub fn run() {
             commands::add_manual_peer,
             commands::send_staged_offer,
             commands::respond_to_incoming_offer,
+            commands::get_quick_share_snapshot,
+            commands::respond_to_quick_share,
             commands::cancel_transfer,
             commands::set_transfer_paused,
             commands::retry_transfer,

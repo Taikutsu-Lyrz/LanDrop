@@ -3,8 +3,10 @@
   import type { IncomingTransferOffer } from "../api/types";
   import { formatBytes } from "../utils/format";
 
-  export let offer: IncomingTransferOffer;
+  export let offer: Pick<IncomingTransferOffer, "senderName" | "fileCount" | "directoryCount" | "totalBytes" | "topLevelItems">;
   export let busy = false;
+  export let verificationCode = "";
+  export let error = "";
 
   const dispatch = createEventDispatcher<{ accept: void; reject: void }>();
 
@@ -14,7 +16,7 @@
 
 <div class="modal-backdrop">
   <section class="modal-card incoming-offer-card">
-    <span class="mini-pill accent">Incoming transfer</span>
+    <span class="mini-pill accent">{verificationCode ? "Quick Share" : "Incoming transfer"}</span>
     <h3>{offer.senderName}</h3>
     <p>
       Wants to send {offer.fileCount} files
@@ -24,7 +26,10 @@
       for a total of {formatBytes(offer.totalBytes)}.
     </p>
 
-    <details class="offer-items-menu">
+    {#if verificationCode}
+      <p>Match this code on the sending device before accepting. <strong>{verificationCode}</strong></p>
+    {/if}
+    <details class="offer-items-menu" open={Boolean(verificationCode)}>
       <summary>
         <span>Selected items</span>
         <span>{offer.topLevelItems.length} item{offer.topLevelItems.length === 1 ? "" : "s"}</span>
@@ -49,6 +54,7 @@
       </div>
     </details>
 
+    {#if error}<p role="alert">{error}</p>{/if}
     <div class="inline-actions">
       <button class="primary-button" disabled={busy} on:click={() => dispatch("accept")}>
         {busy ? "Working..." : "Accept"}

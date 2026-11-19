@@ -2,8 +2,8 @@
 
 ### Experimental Quick Share receiving on Windows
 
-The WinLook pill can receive files sent from Android's built-in Quick Share
-menu over the same Wi-Fi. The prototype uses a separate Python environment
+LanDrop for Windows and the WinLook pill can receive files sent from Android's
+built-in Quick Share menu over the same Wi-Fi. The prototype uses a separate Python environment
 with MultiDrop's Quick Share backend. Set it up from PowerShell with Python
 3.11 or newer and Git installed.
 
@@ -14,9 +14,9 @@ $env:LANDROP_QUICK_SHARE_PYTHON = Join-Path $quickShareEnv 'Scripts\python.exe'
 & $env:LANDROP_QUICK_SHARE_PYTHON -m pip install 'git+https://github.com/digitaldanis/multidrop.git@60119f5d32ae2c68ca755c04776e0d62b6a43489'
 ```
 
-Build WinLook with this LanDrop helper and launch WinLook from that PowerShell
-session so the helper inherits the environment variable. Turn on receiving
-with the LanDrop quick setting. On the phone, share a file using Quick Share,
+Launch LanDrop from that PowerShell session, or launch WinLook with this LanDrop
+helper bundled. Enable receiving in LanDrop's Receive tab or with the WinLook
+LanDrop quick setting. On the phone, share a file using Quick Share,
 select the PC ending in **(LanDrop)**, and match the verification code on both
 screens before accepting. Files go into a per-transfer folder under
 **Downloads → LanDrop Quick Share**.
@@ -25,6 +25,11 @@ The prototype announces itself over mDNS on the PC's default IPv4 interface
 and listens on TCP port 53318. Windows Firewall must permit the receiver on the
 private network. Discovery depends on the phone and Wi-Fi network. The
 prototype covers file receiving over Wi-Fi.
+
+In LanDrop for Android, select one or more files and tap **Share with Quick
+Share**. Choose **Quick Share** from Android's share menu. Android handles
+incoming Quick Share requests and stores completed files in Downloads, where
+you can also select them again from LanDrop's file picker.
 
 LanDrop is a lightweight LAN file-transfer app for Windows and Android. It is built for direct local transfers without SMB shares, cloud accounts, internet servers, or Windows shared-folder setup.
 
