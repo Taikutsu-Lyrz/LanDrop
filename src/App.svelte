@@ -229,6 +229,7 @@
     incomingOffer: QuickShareOffer | null;
     transfer: { displayName: string; progressPct: number } | null;
     outcome: { id: string; completed: boolean } | null;
+    transfers?: TransferSummary[];
     outgoing: {
       status: string;
       progressPct: number;
@@ -287,13 +288,16 @@
 
   $: nearbyDevices = [
     ...devices,
-    ...quickShareDevices.map((device) => ({ ...device, deviceId: device.id, deviceKind: device.kind }))
+    ...quickShareDevices
+      .filter((device) => !devices.some((peer) => peer.ip === device.ip))
+      .map((device) => ({ ...device, deviceId: device.id, deviceKind: device.kind }))
   ] satisfies NearbyDevice[];
   $: selectedDevice =
     nearbyDevices.find((device) => device.deviceId === selectedDeviceId) ?? null;
   $: selectedQuickShare = selectedDevice !== null && "source" in selectedDevice;
   $: receiveEnabled = settings?.receiveEnabled ?? false;
-  $: recentTransfers = transfers.slice(0, 6);
+  $: allTransfers = [...(quickShare?.transfers ?? []).slice().reverse(), ...transfers];
+  $: recentTransfers = allTransfers.slice(0, 6);
   $: stagedItems = sendDraft?.topLevelItems.slice(0, 6) ?? [];
   $: pairCodeDigits = pairCodeInput.trim();
   $: pairCodeInvalid =
@@ -839,6 +843,10 @@
     } finally {
       respondingToIncoming = false;
     }
+  }
+
+  function controllable(transfer: TransferSummary) {
+    return !transfer.transferId.startsWith("quick-");
   }
 
   async function answerQuickShare(accept: boolean) {
@@ -1673,7 +1681,7 @@
                 <h2>Transfers</h2>
                 <p>Recent activity on this device.</p>
               </div>
-              {#if transfers.length > 0}
+              {#if allTransfers.length > 0}
                 <button class="soft-button" on:click={handleClearHistory}>Clear</button>
               {/if}
             </div>
@@ -1709,12 +1717,12 @@
                       </span>
                     </div>
                     <div class="inline-actions">
-                      {#if transfer.direction === "outgoing" && (transfer.status === "awaiting_accept" || transfer.status === "accepted")}
+                      {#if controllable(transfer) && transfer.direction === "outgoing" && (transfer.status === "awaiting_accept" || transfer.status === "accepted")}
                         <button class="soft-button" on:click={() => handleCancelTransfer(transfer.transferId)}>
                           Cancel
                         </button>
                       {/if}
-                      {#if transfer.status === "transferring"}
+                      {#if controllable(transfer) && transfer.status === "transferring"}
                         <button class="soft-button" on:click={() => handleTransferPause(transfer.transferId, true)}>
                           Pause
                         </button>
@@ -1730,7 +1738,7 @@
                           Cancel
                         </button>
                       {/if}
-                      {#if transfer.direction === "outgoing" && (transfer.status === "failed" || transfer.status === "canceled")}
+                      {#if controllable(transfer) && transfer.direction === "outgoing" && (transfer.status === "failed" || transfer.status === "canceled")}
                         <button class="soft-button" on:click={() => handleRetryTransfer(transfer.transferId)}>
                           Retry
                         </button>
@@ -1777,37 +1785,9 @@
             {#if settings?.requirePairCode}
               <span class="mini-pill accent">Code {settings.pairCode}</span>
             {/if}
-            <span class="mini-pill">{devices.length} nearby</span>
+            <span class="mini-pill">{nearbyDevices.length} nearby</span>
           </div>
         </section>
-
-        {#if quickShareConfigured}
-          <section class="content-card">
-            <div class="section-header">
-              <div>
-                <h2>Quick Share</h2>
-                {#if quickShare?.discoverable}
-                  <p>Choose {quickShare.deviceName} in Quick Share on your Android device.</p>
-                {:else if receiveEnabled}
-                  <p>Waiting for the Quick Share receiver and your Wi-Fi connection.</p>
-                {:else}
-                  <p>Quick Share receiving is paused.</p>
-                {/if}
-              </div>
-            </div>
-            {#if quickShare?.transfer}
-              <div class="transfer-line">
-                <strong>{quickShare.transfer.displayName}</strong>
-                <span>{quickShare.transfer.progressPct}%</span>
-              </div>
-              <div class="progress-track">
-                <span style:width={`${quickShare.transfer.progressPct}%`}></span>
-              </div>
-            {:else if quickShare?.outcome}
-              <p role="status">{quickShare.outcome.completed ? "Saved to Downloads / LanDrop Quick Share." : "Quick Share transfer failed."}</p>
-            {/if}
-          </section>
-        {/if}
 
         <section class="content-card">
           <div class="section-header">
@@ -1848,12 +1828,12 @@
                       </span>
                     </div>
                   <div class="inline-actions">
-                    {#if transfer.direction === "outgoing" && (transfer.status === "awaiting_accept" || transfer.status === "accepted")}
+                    {#if controllable(transfer) && transfer.direction === "outgoing" && (transfer.status === "awaiting_accept" || transfer.status === "accepted")}
                       <button class="soft-button" on:click={() => handleCancelTransfer(transfer.transferId)}>
                         Cancel
                       </button>
                     {/if}
-                    {#if transfer.status === "transferring"}
+                    {#if controllable(transfer) && transfer.status === "transferring"}
                       <button class="soft-button" on:click={() => handleTransferPause(transfer.transferId, true)}>
                         Pause
                       </button>

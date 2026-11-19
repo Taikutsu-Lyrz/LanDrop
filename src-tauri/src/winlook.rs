@@ -336,10 +336,9 @@ async fn process(
             if refresh {
                 state.send_discovery_command(DiscoveryCommand::ProbeNow);
             }
-            let mut peers = state
-                .peers()
-                .await
-                .into_iter()
+            let local_peers = state.peers().await;
+            let mut peers = local_peers
+                .iter()
                 .filter(|peer| peer.availability == Availability::Available)
                 .map(|peer| {
                     json!({
@@ -352,7 +351,18 @@ async fn process(
                 .collect::<Vec<_>>();
             let mut receiver = quick_share.lock().await;
             if let Some(quick_share) = receiver.as_mut() {
-                peers.extend(quick_share.devices(state).await.unwrap_or_default());
+                peers.extend(
+                    quick_share
+                        .devices(state)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|device| {
+                            !local_peers
+                                .iter()
+                                .any(|peer| device["ip"].as_str() == Some(peer.ip.as_str()))
+                        }),
+                );
             }
             Ok(json!({ "devices": peers, "quickShare": receiver.is_some() }))
         }

@@ -11,9 +11,100 @@ import time
 import uuid
 from pathlib import Path
 
-from multidrop.backends.quickshare import frames, inbound, outbound
+from multidrop.backends.quickshare import connection, frames, inbound, outbound
 from multidrop.backends.quickshare.mdns import MdnsPublisher, browse, default_address
+from multidrop.backends.quickshare.pb import offline_wire_formats_pb2 as ow
 from multidrop.core import TransferError
+
+# Phones that hide their name (Contacts / Your devices visibility) set bit 0x10 in
+# endpoint info and Nearby Connections then copies the raw endpoint info bytes into
+# endpoint_name, so the library's fallback shows binary salt as the sender name.
+# Keep the request so the receiver can pick a readable name itself.
+connection_requests = {}
+_read_offline_plain = connection.QSConnection.read_offline_plain
+
+
+async def _read_offline_plain_recording(self, expected_type):
+    frame = await _read_offline_plain(self, expected_type)
+    if expected_type == ow.V1Frame.CONNECTION_REQUEST:
+        connection_requests[self.peer_address] = frame.connection_request
+    return frame
+
+
+connection.QSConnection.read_offline_plain = _read_offline_plain_recording
+
+host_names = {}
+
+
+def readable(name):
+    name = (name or "").strip()
+    if not name or len(name) > 128 or "\ufffd" in name or not name.isprintable():
+        return None
+    return name
+
+
+def kind_name(device_type):
+    return frames.DEVICE_TYPE_NAMES.get(device_type, "unknown")
+
+
+def fallback_name(kind):
+    if kind in ("phone", "tablet", "foldable"):
+        return f"Android {kind}"
+    return f"Nearby {kind if kind != 'unknown' else 'device'}"
+
+
+async def host_name(ip):
+    """The router's DHCP name for the phone, which usually is its device name."""
+    if ip in host_names:
+        return host_names[ip]
+    name = None
+    try:
+        host = (await asyncio.wait_for(asyncio.to_thread(socket.gethostbyaddr, ip), 1.5))[0]
+        label = host.split(".")[0]
+        if label and label != ip and not label.replace("-", "").isdigit():
+            name = readable(label)
+    except (OSError, TimeoutError, UnicodeError):
+        pass
+    host_names[ip] = name
+    return name
+
+
+async def sender_identity(address):
+    """(name, kind, real) for the phone that just connected."""
+    request = connection_requests.pop(address, None)
+    kind, name = "phone", None
+    if request is not None:
+        try:
+            info = frames.EndpointInfo.parse(request.endpoint_info)
+            kind = kind_name(info.device_type)
+            name = readable(info.name)
+        except ValueError:
+            pass
+        if not name and request.endpoint_name != request.endpoint_id:
+            name = readable(request.endpoint_name)
+    if name:
+        return name, kind, True
+    return await host_name(address) or fallback_name(kind), kind, False
+
+
+def transfer_summary(transfer_id, direction, peer_name, display_name, file_count, total_bytes=0):
+    """A LanDrop TransferSummary, plus the fields the Quick Share status line uses."""
+    return {
+        "transferId": transfer_id,
+        "peerName": peer_name[:160],
+        "direction": direction,
+        "status": "transferring",
+        "fileCount": file_count,
+        "totalBytes": total_bytes,
+        "completedBytes": 0,
+        "progressPct": 0,
+        "currentFile": None,
+        "speedMbps": None,
+        "etaSeconds": None,
+        "displayName": display_name[:255],
+        "verificationCode": "",
+        "detail": "",
+    }
 
 
 class Receiver:
@@ -31,7 +122,9 @@ class Receiver:
         self.scan_started = float("-inf")
         self.peers = {}
         self.jobs = {}
+        self.received = {}
         self.sender = None
+        self.device_name = socket.gethostname()[:60]
 
     async def discover(self):
         address = default_address()
@@ -41,6 +134,16 @@ class Receiver:
             f"quick-peer-{peer.endpoint_id}": (peer, now)
             for peer in peers
         }
+        await asyncio.gather(*(
+            host_name(peer.address) for peer in peers if not readable(peer.info.name)
+        ))
+
+    @staticmethod
+    def peer_name(peer):
+        name = readable(peer.info.name)
+        if name:
+            return name, True
+        return host_names.get(peer.address) or fallback_name(kind_name(peer.info.device_type)), False
 
     def devices(self):
         now = time.monotonic()
@@ -51,11 +154,11 @@ class Receiver:
         for key, (peer, found_at) in self.peers.items():
             if now - found_at > 10:
                 continue
-            kind = frames.DEVICE_TYPE_NAMES.get(peer.info.device_type, "unknown")
-            name = peer.info.name or f"Nearby {kind if kind != 'unknown' else 'device'}"
+            name, real = self.peer_name(peer)
             devices.append({
-                "id": key, "name": name[:128], "kind": kind, "source": "quickShare",
-                "anonymous": not peer.info.name, "ip": peer.address, "port": peer.port,
+                "id": key, "name": name[:128], "kind": kind_name(peer.info.device_type),
+                "source": "quickShare", "anonymous": not real,
+                "ip": peer.address, "port": peer.port,
             })
         return sorted(devices, key=lambda device: device["name"].casefold())
 
@@ -76,16 +179,8 @@ class Receiver:
             return {"error": "Choose up to 128 local files for Quick Share"}
         transfer_id = "quick-send-" + uuid.uuid4().hex
         peer = entry[0]
-        job = {
-            "transferId": transfer_id,
-            "direction": "outgoing",
-            "peerName": peer.info.name or "Nearby device",
-            "displayName": paths[0].name[:255],
-            "status": "scanning",
-            "progressPct": 0,
-            "verificationCode": "",
-            "detail": "",
-        }
+        job = transfer_summary(transfer_id, "outgoing", self.peer_name(peer)[0], paths[0].name, len(paths))
+        job["status"] = "scanning"
         if len(self.jobs) >= 12:
             del self.jobs[next(iter(self.jobs))]
         self.jobs[transfer_id] = job
@@ -122,30 +217,32 @@ class Receiver:
                 if name == "file_sent":
                     sent += size_by_name[details["file"]]
                 job["status"] = "transferring"
-                job["progressPct"] = min(100, 100 * (sent + details.get("done", 0)) // max(1, total))
+                job["completedBytes"] = min(total, sent + details.get("done", 0))
+                job["progressPct"] = min(100, 100 * job["completedBytes"] // max(1, total))
+                job["currentFile"] = details.get("file")
 
         try:
             entries = await asyncio.to_thread(collect)
             total = sum(size_by_name.values())
+            job["totalBytes"] = total
             await outbound.send(peer.address, peer.port, our_name=self.device_name,
                                 entries=entries, on_event=event)
         except (TransferError, OSError, ValueError) as error:
             status = "rejected" if str(error) == "rejected by receiver" else "failed"
-            job.update(status=status, detail=str(error))
+            job.update(status=status, detail=str(error), currentFile=None)
         else:
-            job.update(status="completed", progressPct=100)
+            job.update(status="completed", progressPct=100, completedBytes=total, currentFile=None)
 
-    @property
-    def device_name(self):
-        return socket.gethostname()[:40] + " (LanDrop)"
-
-    async def set_visible(self, visible):
+    async def set_visible(self, visible, device_name=None):
         if not visible and self.decision and not self.decision.done():
             self.decision.set_result(False)
+        name = (readable(device_name) or socket.gethostname())[:60]
+        renamed = name != self.device_name
+        self.device_name = name
         address = default_address() if visible else None
         if address and address.startswith("127."):
             address = None
-        if self.publisher and self.publisher.addresses == [address]:
+        if self.publisher and self.publisher.addresses == [address] and not renamed:
             return
         if self.server:
             self.server.close()
@@ -186,12 +283,16 @@ class Receiver:
                 or not all(file.text is None and 0 <= file.size <= 2**63 - 1 for file in files)
                 or offer.total_size > 2**63 - 1):
                 return set()
+            sender_name, sender_kind, real_name = await sender_identity(offer.sender_address)
             self.decision = asyncio.get_running_loop().create_future()
             self.offer = {
                 "transferId": transfer_id,
                 "source": "quickShare",
                 "verificationCode": pin,
-                "senderName": offer.sender_name[:160],
+                "senderName": sender_name[:160],
+                "senderAnonymous": not real_name,
+                "senderIp": offer.sender_address,
+                "senderKind": sender_kind,
                 "fileCount": len(files),
                 "directoryCount": 0,
                 "topLevelItems": [
@@ -204,14 +305,13 @@ class Receiver:
                 async with asyncio.timeout(90):
                     accepted = await self.decision
                 if accepted:
-                    self.active = {
-                        "transferId": transfer_id,
-                        "displayName": files[0].name[:255],
-                        "direction": "incoming",
-                        "status": "transferring",
-                        "progressPct": 0,
-                        "totalBytes": offer.total_size,
-                    }
+                    self.active = transfer_summary(
+                        transfer_id, "incoming", self.offer["senderName"], files[0].name,
+                        len(files), offer.total_size,
+                    )
+                    if len(self.received) >= 12:
+                        del self.received[next(iter(self.received))]
+                    self.received[transfer_id] = self.active
                 return {file.id for file in files} if accepted else set()
             except TimeoutError:
                 return set()
@@ -228,7 +328,8 @@ class Receiver:
                     # Recheck the actual file size for the small files sent as one payload.
                     if name == "file_received":
                         completed_bytes += Path(details["path"]).stat().st_size
-                    done = completed_bytes + details.get("done", 0)
+                    done = min(self.active["totalBytes"], completed_bytes + details.get("done", 0))
+                    self.active["completedBytes"] = done
                     self.active["progressPct"] = min(
                         100, 100 * done // max(1, self.active["totalBytes"])
                     )
@@ -242,8 +343,14 @@ class Receiver:
                 reader, writer, download_dir=destination, on_offer=offer_files, on_event=event
             )
         finally:
+            connection_requests.pop(writer.get_extra_info("peername", ("",))[0], None)
             if accepted:
                 self.outcome = {"id": transfer_id, "completed": completed}
+                if self.active is not None:
+                    self.active["status"] = "completed" if completed else "failed"
+                    if completed:
+                        self.active["completedBytes"] = self.active["totalBytes"]
+                        self.active["progressPct"] = 100
             self.offer = self.decision = self.active = self.session = None
             writer.close()
             if destination is not None:
@@ -253,7 +360,7 @@ class Receiver:
     async def command(self, request):
         action = request["action"]
         if action == "snapshot":
-            await self.set_visible(request["visible"])
+            await self.set_visible(request["visible"], request.get("deviceName"))
             return {
                 "deviceName": self.device_name,
                 "discoverable": self.publisher is not None,
@@ -262,11 +369,22 @@ class Receiver:
                 "transfer": self.active,
                 "outcome": self.outcome,
                 "outgoing": next(reversed(self.jobs.values()), None),
+                "transfers": [*self.received.values(), *self.jobs.values()],
             }
         if action == "devices":
             return {"devices": self.devices()}
         if action == "send":
             return self.start_send(request)
+        if action == "forget":
+            target = request.get("transferId")
+            for history in (self.received, self.jobs):
+                for transfer_id in [
+                    key for key, item in history.items()
+                    if item["status"] in ("completed", "failed", "rejected")
+                    and target in (None, key)
+                ]:
+                    del history[transfer_id]
+            return {"forgotten": True}
         if action == "sendStatus":
             return self.jobs.get(request["transferId"], {"error": "Transfer is no longer available"})
         if action != "respond":

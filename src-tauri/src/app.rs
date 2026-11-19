@@ -286,6 +286,11 @@ impl AppState {
         self.inner.settings.read().await.receive_enabled
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn device_name(&self) -> String {
+        self.inner.settings.read().await.device_name.clone()
+    }
+
     pub async fn set_remote_access_enabled(&self, enabled: bool) -> AppSettings {
         let mut settings = self.inner.settings.write().await;
         settings.remote_access_enabled = enabled;

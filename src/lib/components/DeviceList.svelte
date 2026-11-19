@@ -90,9 +90,7 @@
           <div class="device-subtitle">{device.ip}:{device.port}</div>
           <div class="device-tags">
             <span class="mini-pill">{deviceTypeLabel(device)}</span>
-            {#if "source" in device}
-              <span class="mini-pill">Quick Share</span>
-            {:else}
+            {#if !("source" in device)}
               <span class="mini-pill">{formatAdapterKind(device.adapterKind)}</span>
               {#if device.requiresPairCode}
                 <span class="mini-pill accent">Pair code</span>

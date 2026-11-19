@@ -577,8 +577,22 @@ pub async fn clear_transfer_history(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.clear_transfer_history().await;
+    forget_quick_share_transfers(&app, None).await;
     events::emit_transfers_updated(&app, &state.transfers().await)?;
     Ok(())
+}
+
+async fn forget_quick_share_transfers(app: &AppHandle, transfer_id: Option<&str>) {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        let receiver = app.state::<crate::quick_share::QuickShareState>();
+        if let Some(receiver) = receiver.lock().await.as_mut() {
+            let _ = receiver.forget(transfer_id).await;
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (app, transfer_id);
 }
 
 #[tauri::command]
@@ -587,7 +601,11 @@ pub async fn delete_transfer_history_item(
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> Result<(), String> {
-    state.delete_transfer_history_item(&transfer_id).await;
+    if transfer_id.starts_with("quick-") {
+        forget_quick_share_transfers(&app, Some(&transfer_id)).await;
+    } else {
+        state.delete_transfer_history_item(&transfer_id).await;
+    }
     events::emit_transfers_updated(&app, &state.transfers().await)?;
     Ok(())
 }

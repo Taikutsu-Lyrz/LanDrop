@@ -13,7 +13,7 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-use crate::app::AppState;
+use crate::{app::AppState, types::PeerDevice};
 
 const MAX_REPLY: u64 = 256 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -27,6 +27,7 @@ pub struct QuickShare {
     retry_at: Instant,
     last_outcome: String,
     last_send_outcome: String,
+    sender_names: Vec<(String, String)>,
 }
 
 impl QuickShare {
@@ -45,6 +46,7 @@ impl QuickShare {
             retry_at: Instant::now(),
             last_outcome: String::new(),
             last_send_outcome: String::new(),
+            sender_names: Vec::new(),
         })
     }
 
@@ -56,8 +58,10 @@ impl QuickShare {
             return Value::Null;
         }
 
-        let snapshot = match self
-            .query(json!({ "action": "snapshot", "visible": visible }))
+        let mut snapshot = match self
+            .query(json!({
+                "action": "snapshot", "visible": visible, "deviceName": state.device_name().await
+            }))
             .await
         {
             Ok(snapshot) => snapshot,
@@ -73,6 +77,7 @@ impl QuickShare {
                 state.record_transfer_outcome(snapshot["outcome"]["completed"] == true);
             }
         }
+        self.name_anonymous_sender(&mut snapshot, state).await;
         let outgoing = &snapshot["outgoing"];
         if let (Some(id), Some(status)) =
             (outgoing["transferId"].as_str(), outgoing["status"].as_str())
@@ -112,16 +117,47 @@ impl QuickShare {
             if device["anonymous"] != true {
                 continue;
             }
-            let mut matching = local_peers.iter().filter(|peer| {
-                device["ip"].as_str() == Some(peer.ip.as_str())
-                    && (device["kind"] == peer.device_kind.as_str()
-                        || (device["kind"] == "phone" && peer.device_kind == "android"))
-            });
-            if let (Some(peer), None) = (matching.next(), matching.next()) {
-                device["name"] = json!(peer.name);
+            if let Some(name) = local_peer_name(&local_peers, &device["ip"], &device["kind"]) {
+                device["name"] = json!(name);
             }
         }
         Ok(devices)
+    }
+
+    /// Phones that hide their Quick Share name often run LanDrop too, under a real name.
+    async fn name_anonymous_sender(&mut self, snapshot: &mut Value, state: &AppState) {
+        if let Some(offer) = snapshot
+            .get_mut("incomingOffer")
+            .filter(|offer| offer["senderAnonymous"] == true)
+        {
+            let peers = state.peers().await;
+            if let (Some(id), Some(name)) = (
+                offer["transferId"].as_str().map(str::to_owned),
+                local_peer_name(&peers, &offer["senderIp"], &offer["senderKind"]),
+            ) {
+                offer["senderName"] = json!(name);
+                if !self.sender_names.iter().any(|(known, _)| *known == id) {
+                    if self.sender_names.len() >= 12 {
+                        self.sender_names.remove(0);
+                    }
+                    self.sender_names.push((id, name.to_owned()));
+                }
+            }
+        }
+        for transfer in snapshot["transfers"].as_array_mut().into_iter().flatten() {
+            if let Some((_, name)) = self
+                .sender_names
+                .iter()
+                .find(|(id, _)| transfer["transferId"] == id.as_str())
+            {
+                transfer["peerName"] = json!(name);
+            }
+        }
+    }
+
+    pub async fn forget(&mut self, transfer_id: Option<&str>) -> Result<Value, String> {
+        self.query(json!({ "action": "forget", "transferId": transfer_id }))
+            .await
     }
 
     pub async fn start_send(
@@ -166,6 +202,18 @@ impl QuickShare {
             return Err(error.to_owned());
         }
         Ok(result)
+    }
+}
+
+fn local_peer_name<'a>(peers: &'a [PeerDevice], ip: &Value, kind: &Value) -> Option<&'a str> {
+    let mut matching = peers.iter().filter(|peer| {
+        ip.as_str() == Some(peer.ip.as_str())
+            && (*kind == peer.device_kind.as_str()
+                || (*kind == "phone" && peer.device_kind == "android"))
+    });
+    match (matching.next(), matching.next()) {
+        (Some(peer), None) => Some(peer.name.as_str()),
+        _ => None,
     }
 }
 
