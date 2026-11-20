@@ -2,8 +2,9 @@
 
 This document explains how to cut a LanDrop release with the
 [`release.yml`](.github/workflows/release.yml) GitHub Actions workflow,
-which builds the **Windows Tauri 2 NSIS + MSI installers and a portable zip**
-plus the **Android APK/AAB**, and attaches them to a draft GitHub Release.
+which builds from a single source commit and attaches a source archive, the
+Windows installers and portable ZIP, and the Android build to a draft GitHub
+Release. Signed Android builds include an APK and AAB.
 
 ## TL;DR
 
@@ -11,6 +12,7 @@ plus the **Android APK/AAB**, and attaches them to a draft GitHub Release.
 |---|---|
 | Normal release (recommended) | Actions → **Release** → **Run workflow** → set `version` to e.g. `0.2.0` → **Run workflow** |
 | Re-release current tree as-is | Actions → **Release** → **Run workflow** → leave `version` empty → **Run workflow** |
+| Windows and source only | In **Run workflow**, turn off **Rebuild Android from source** |
 | Tag-driven release | `git tag v0.2.0 && git push origin v0.2.0` |
 | Publish | Open the draft release on GitHub, check the assets, press **Publish** |
 
@@ -36,14 +38,15 @@ The `prepare` job:
   the dispatch branch (plain push, never force-push),
 - creates (or reuses) a **draft** GitHub Release for tag `v0.2.0`.
 
-Then `build-windows` and `build-android` build that exact commit and attach
-their outputs to the draft release.
+Then the Windows and Android jobs build that exact commit and attach their
+outputs to the draft release. Manual runs can skip the Android job when
+attaching a separately signed APK.
 
 ### Option B — workflow dispatch without a version
 
-Leave `version` empty. The workflow releases the **current** `package.json`
-version without rewriting any files. Useful for rebuilding/re-attaching
-assets for the version already in the tree.
+Leave `version` empty. The workflow uses the current version and Android build
+code from the checkout. If a tag for that version already exists, verify it
+points to the source commit you intend to release before attaching new assets.
 
 ### Option C — push a tag
 
@@ -62,7 +65,13 @@ locally) before tagging.
 - Versions are strict semver `MAJOR.MINOR.PATCH` (e.g. `0.2.0`).
 - Tags are `v` + version (`v0.2.0`); the leading `v` is stripped for file contents.
 - Android `versionCode` is derived: `MAJOR * 10000 + MINOR * 100 + PATCH`
-  (e.g. `0.1.0` → `100`, `0.2.0` → `200`, `1.3.7` → `10307`).
+  (e.g. `0.1.0` → `100`, `0.2.0` → `200`, `1.3.7` → `10307`)
+  when the version is bumped by `tools/bump-version.sh`. For an Android
+  update, check the final artifact's build code against the version already
+  installed or uploaded to Google Play.
+
+The current default is Android version `0.2.0` with code `106`.
+Blank-version and tag-only builds use the Gradle version already in the source tree.
 
 To bump locally (same script CI uses):
 
@@ -75,6 +84,7 @@ git diff   # review, then commit
 
 | Job | Runner | Output |
 |---|---|---|
+| `prepare` | `ubuntu-latest` | `LanDrop-vX.Y.Z-source.zip` for the source commit |
 | `build-windows` | `windows-latest` | Three Windows artifacts (see below), each uploaded separately and attached to the draft release |
 | `build-android` | `ubuntu-latest` | Verified files staged under `android/release-out/`: a signed release APK/AAB when signing secrets exist, otherwise one clearly labeled debug-signed APK |
 
@@ -140,16 +150,43 @@ Also required is the default `GITHUB_TOKEN` with `contents: write`
 (already configured at the top of `release.yml`) for tags, draft releases,
 version-bump commits, and asset uploads.
 
+For a signed local Android build, set `storeFile`, `storePassword`, `keyAlias`,
+and `keyPassword` in the local `android/keystore.properties`, or supply
+`LANDROP_STORE_FILE`, `LANDROP_STORE_PASSWORD`, `LANDROP_KEY_ALIAS`, and
+`LANDROP_KEY_PASSWORD` as environment variables. Keep the properties file and
+keystore out of Git. Debug builds need no release signing credentials.
+
 ## Publishing checklist
 
-1. Wait for `prepare`, `build-windows`, `build-android` to all go green.
+1. Wait for `prepare`, `build-windows`, and, when enabled, `build-android` to pass.
 2. Open the draft release (`vX.Y.Z`) on GitHub.
-3. Verify assets: Windows NSIS `.exe`, MSI `.msi`, portable `.zip` + Android
-   `.apk` (and `.aab` if signed).
-4. Smoke-test: install the NSIS and/or MSI build on a Windows machine; run
-   the portable zip (confirm WebView2 is present); install the APK on a
-   device (`adb install app-*.apk`).
+3. Verify the source archive, Windows NSIS `.exe`, MSI `.msi`, and portable
+   `.zip`. If Android was built, verify the `.apk` and, for a signed release,
+   the `.aab`. For a Play release, upload the signed AAB to the appropriate
+   testing or production track.
+4. Install and start the Windows build. For Android, follow the verification
+   steps below.
 5. Edit release notes if needed, then **Publish release**.
+
+### Android verification
+
+Run the Android unit tests before publishing:
+
+```powershell
+cd android
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
+```
+
+On a real Android device, install the APK and check:
+
+- First-run setup, all six languages, and the right-to-left layout in Dari.
+- Light, Dark, OLED, and System default themes. Pin and rearrange Settings
+  sections, restart the app, and check that preferences persist.
+- File and folder transfers, including selecting a file from Downloads.
+  Receive once to **Downloads/LanDrop** on Android 10 or later and once to a
+  folder chosen with the system picker.
+- Transfer approval and cancellation. On devices that support them, test
+  Wi-Fi Direct pairing and the Android share menu's Quick Share handoff.
 
 ## Troubleshooting
 
