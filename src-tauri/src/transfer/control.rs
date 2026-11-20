@@ -234,6 +234,10 @@ async fn send_offer_with_draft_with_id(
         .peer_by_id(&target_device_id)
         .await
         .ok_or_else(|| "selected device is no longer available".to_string())?;
+    #[cfg(windows)]
+    if crate::localsend::is_peer(&peer.device_id) {
+        return crate::localsend::send(state, app, peer, draft, transfer_id).await;
+    }
     let identity = state.discovery_identity().await;
     let max_parallel_file_streams = state.bootstrap().await.settings.concurrent_file_streams;
 

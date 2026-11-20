@@ -2902,7 +2902,7 @@ async fn maybe_emit_parallel_progress(
     .await
 }
 
-async fn emit_progress(
+pub(crate) async fn emit_progress(
     state: &AppState,
     app: &tauri::AppHandle,
     transfer_id: &str,
@@ -2981,12 +2981,12 @@ async fn build_resume_plan(
     Ok(files)
 }
 
-fn build_destination_root(base: &Path, peer_name: &str, transfer_id: &str) -> PathBuf {
+pub(crate) fn build_destination_root(base: &Path, peer_name: &str, transfer_id: &str) -> PathBuf {
     let _ = (peer_name, transfer_id);
     base.join("LanDrop")
 }
 
-fn temporary_output_path(output_path: &Path) -> PathBuf {
+pub(crate) fn temporary_output_path(output_path: &Path) -> PathBuf {
     let file_name = output_path
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
@@ -2994,7 +2994,7 @@ fn temporary_output_path(output_path: &Path) -> PathBuf {
     output_path.with_file_name(format!("{file_name}.landrop-part"))
 }
 
-fn resolve_destination_path(
+pub(crate) fn resolve_destination_path(
     base: &Path,
     relative_path: &str,
     is_file: bool,

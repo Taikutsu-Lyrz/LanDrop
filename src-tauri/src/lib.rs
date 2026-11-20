@@ -4,6 +4,8 @@ mod config;
 mod discovery;
 mod error;
 mod events;
+#[cfg(windows)]
+mod localsend;
 mod logging;
 mod notifications;
 #[cfg(windows)]
@@ -72,6 +74,7 @@ pub fn run() {
             state.start_remote_server(app.handle().clone());
             #[cfg(windows)]
             {
+                localsend::start(state.clone(), app.handle().clone());
                 let receiver = app
                     .path()
                     .download_dir()

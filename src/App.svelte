@@ -299,9 +299,12 @@
   $: allTransfers = [...(quickShare?.transfers ?? []).slice().reverse(), ...transfers];
   $: recentTransfers = allTransfers.slice(0, 6);
   $: stagedItems = sendDraft?.topLevelItems.slice(0, 6) ?? [];
+  $: usesPairCode =
+    !!selectedDevice && "requiresPairCode" in selectedDevice &&
+    !selectedDevice.deviceId.startsWith("localsend-");
   $: pairCodeDigits = pairCodeInput.trim();
   $: pairCodeInvalid =
-    !!selectedDevice && "requiresPairCode" in selectedDevice &&
+    usesPairCode && !!selectedDevice && "requiresPairCode" in selectedDevice &&
     (selectedDevice.requiresPairCode
       ? pairCodeDigits.length !== 6
       : pairCodeDigits.length > 0 && pairCodeDigits.length !== 6);
@@ -1620,7 +1623,7 @@
                   <span>{sendDraft.rootCount} selected item{sendDraft.rootCount === 1 ? "" : "s"}</span>
                 </div>
 
-                {#if selectedDevice && "requiresPairCode" in selectedDevice}
+                {#if usesPairCode && selectedDevice && "requiresPairCode" in selectedDevice}
                   <label class="field-block">
                     <span>{selectedDevice.requiresPairCode ? "Pair code required" : "Pair code if required"}</span>
                     <input

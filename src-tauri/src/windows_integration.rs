@@ -20,6 +20,16 @@ pub fn ensure_firewall_rules(settings: &AppSettings) -> FirewallRuleResult {
         "netsh advfirewall firewall delete rule name=\"LanDrop TCP\" >nul 2>&1 || ver >nul".to_string(),
         "netsh advfirewall firewall delete rule name=\"LanDrop UDP Discovery\" >nul 2>&1 || ver >nul".to_string(),
         "netsh advfirewall firewall delete rule name=\"LanDrop Secure Remote\" >nul 2>&1 || ver >nul".to_string(),
+        "netsh advfirewall firewall delete rule name=\"LanDrop LocalSend\" >nul 2>&1 || ver >nul".to_string(),
+        "netsh advfirewall firewall delete rule name=\"LanDrop LocalSend Discovery\" >nul 2>&1 || ver >nul".to_string(),
+        format!(
+            "netsh advfirewall firewall add rule name=\"LanDrop LocalSend\" dir=in action=allow program=\"{}\" protocol=TCP localport=53317 profile=private,public",
+            exe_path
+        ),
+        format!(
+            "netsh advfirewall firewall add rule name=\"LanDrop LocalSend Discovery\" dir=in action=allow program=\"{}\" protocol=UDP localport=53317 profile=private,public",
+            exe_path
+        ),
         format!(
             "netsh advfirewall firewall add rule name=\"LanDrop TCP\" dir=in action=allow program=\"{}\" protocol=TCP localport={} profile=private,public",
             exe_path, settings.tcp_port
@@ -49,6 +59,8 @@ pub fn remove_firewall_rules() -> FirewallRuleResult {
         "netsh advfirewall firewall delete rule name=\"LanDrop TCP\" >nul 2>&1 || ver >nul".to_string(),
         "netsh advfirewall firewall delete rule name=\"LanDrop UDP Discovery\" >nul 2>&1 || ver >nul".to_string(),
         "netsh advfirewall firewall delete rule name=\"LanDrop Secure Remote\" >nul 2>&1 || ver >nul".to_string(),
+        "netsh advfirewall firewall delete rule name=\"LanDrop LocalSend\" >nul 2>&1 || ver >nul".to_string(),
+        "netsh advfirewall firewall delete rule name=\"LanDrop LocalSend Discovery\" >nul 2>&1 || ver >nul".to_string(),
     ];
     run_elevated_netsh_script(
         "LanDrop firewall removal",

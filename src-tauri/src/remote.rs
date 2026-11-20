@@ -808,7 +808,7 @@ fn remote_identity_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn protect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
     use std::ptr::null;
     use std::slice;
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -846,7 +846,7 @@ fn protect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn unprotect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unprotect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
     use std::ptr::{null, null_mut};
     use std::slice;
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -884,12 +884,12 @@ fn unprotect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn protect_for_current_user(_data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect_for_current_user(_data: &[u8]) -> Result<Vec<u8>, String> {
     Err("Secure remote identity storage is not implemented on this platform.".to_string())
 }
 
 #[cfg(not(windows))]
-fn unprotect_for_current_user(_data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unprotect_for_current_user(_data: &[u8]) -> Result<Vec<u8>, String> {
     Err("Secure remote identity storage is not implemented on this platform.".to_string())
 }
 
