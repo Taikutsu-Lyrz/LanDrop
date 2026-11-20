@@ -40,6 +40,9 @@ enum Request {
     Status {
         transfer_id: String,
     },
+    CancelTransfer {
+        transfer_id: String,
+    },
     ReceiveState,
     ActiveTransfers,
     RespondToIncoming {
@@ -256,6 +259,8 @@ async fn process(
             let mut incoming_offer = serde_json::to_value(state.pending_incoming_offer().await)
                 .map_err(|error| error.to_string())?;
             let mut receive_folder = Value::Null;
+            let mut last_quick_share_send = Value::Null;
+            let mut last_quick_share_receive = Value::Null;
             if !incoming_offer.is_null() {
                 receive_folder = json!(state.receive_folder().await);
             }
@@ -263,15 +268,20 @@ async fn process(
                 let mut snapshot = receiver
                     .snapshot(state.receive_enabled().await, state)
                     .await;
+                if matches!(snapshot["lastIncoming"]["status"].as_str(), Some("completed" | "failed" | "canceled")) {
+                    last_quick_share_receive = snapshot["lastIncoming"].take();
+                }
                 if let Some(items) = transfers.as_array_mut() {
                     if snapshot["transfer"].is_object() {
                         items.push(snapshot["transfer"].take());
                     }
                     if matches!(
                         snapshot["outgoing"]["status"].as_str(),
-                        Some("awaiting_accept" | "transferring")
+                        Some("scanning" | "awaiting_accept" | "transferring")
                     ) {
                         items.push(snapshot["outgoing"].take());
+                    } else {
+                        last_quick_share_send = snapshot["outgoing"].take();
                     }
                 }
                 if !snapshot["incomingOffer"].is_null() {
@@ -282,7 +292,9 @@ async fn process(
             let (instance, outcomes) = state.transfer_outcomes();
             Ok(json!({
                 "transfers": transfers, "instanceId": instance, "outcomes": outcomes,
-                "incomingOffer": incoming_offer, "receiveFolder": receive_folder
+                "incomingOffer": incoming_offer, "receiveFolder": receive_folder,
+                "lastQuickShareSend": last_quick_share_send,
+                "lastQuickShareReceive": last_quick_share_receive,
             }))
         }
         Request::RespondToIncoming {
@@ -351,18 +363,12 @@ async fn process(
                 .collect::<Vec<_>>();
             let mut receiver = quick_share.lock().await;
             if let Some(quick_share) = receiver.as_mut() {
-                peers.extend(
-                    quick_share
-                        .devices(state)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|device| {
-                            !local_peers
-                                .iter()
-                                .any(|peer| device["ip"].as_str() == Some(peer.ip.as_str()))
-                        }),
-                );
+                let devices = quick_share.devices(state, refresh).await.unwrap_or_default();
+                peers.extend(devices.into_iter().filter(|device| {
+                    !local_peers
+                        .iter()
+                        .any(|peer| device["ip"].as_str() == Some(peer.ip.as_str()))
+                }));
             }
             Ok(json!({ "devices": peers, "quickShare": receiver.is_some() }))
         }
@@ -408,6 +414,25 @@ async fn process(
             )
             .await?;
             Ok(json!({ "transferId": transfer.transfer_id }))
+        }
+        Request::CancelTransfer { transfer_id } => {
+            if transfer_id.starts_with("quick-send-") || transfer_id.starts_with("quick-share-") {
+                return quick_share
+                    .lock()
+                    .await
+                    .as_mut()
+                    .ok_or("Quick Share is unavailable")?
+                    .cancel_transfer(&transfer_id)
+                    .await;
+            }
+            if !state
+                .transfer_by_id(&transfer_id)
+                .await
+                .is_some_and(|item| matches!(item.status, TransferStatus::Canceled))
+            {
+                transfer::control::cancel_transfer(state.clone(), app.clone(), transfer_id).await?;
+            }
+            Ok(json!({ "canceled": true }))
         }
         Request::Status { transfer_id } => {
             if transfer_id.starts_with("quick-send-") {

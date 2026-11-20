@@ -87,7 +87,13 @@
             <strong>{device.name}</strong>
             <span class={`mini-pill ${availabilityTone(device)}`}>{availabilityLabel(device)}</span>
           </div>
-          <div class="device-subtitle">{device.ip}:{device.port}</div>
+          <div class="device-subtitle">
+            {#if "source" in device && device.bluetoothOnly}
+              Bluetooth · Direct Wi-Fi when available
+            {:else}
+              {device.ip}:{device.port}
+            {/if}
+          </div>
           <div class="device-tags">
             <span class="mini-pill">{deviceTypeLabel(device)}</span>
             {#if !("source" in device)}

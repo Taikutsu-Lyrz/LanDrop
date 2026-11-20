@@ -230,19 +230,13 @@
     transfer: { displayName: string; progressPct: number } | null;
     outcome: { id: string; completed: boolean } | null;
     transfers?: TransferSummary[];
-    outgoing: {
-      status: string;
-      progressPct: number;
-      displayName: string;
-      peerName: string;
-      verificationCode: string;
-      detail: string;
-    } | null;
+    outgoing: TransferSummary | null;
   };
   let quickShareConfigured = false;
   let quickShare: QuickShareSnapshot | null = null;
   let quickShareDevices: QuickShareDevice[] = [];
   let quickShareStarting = false;
+  let quickShareCanceling = "";
   let quickShareSendError = "";
   $: quickShareSendBusy = quickShareStarting ||
     ["scanning", "awaiting_accept", "transferring"].includes(quickShare?.outgoing?.status ?? "");
@@ -324,7 +318,10 @@
 
     async function pollQuickShare() {
       try {
-        const result = await invoke<{ snapshot: QuickShareSnapshot | null; devices: QuickShareDevice[] } | null>(
+        const result = await invoke<{
+          snapshot: QuickShareSnapshot | null;
+          devices: QuickShareDevice[];
+        } | null>(
           "get_quick_share_snapshot", { discover: currentView === "send" }
         );
         if (!mounted || !result) return;
@@ -852,6 +849,11 @@
     return !transfer.transferId.startsWith("quick-");
   }
 
+  function canCancelQuickShare(transfer: TransferSummary) {
+    return transfer.transferId.startsWith("quick-send-") &&
+      ["scanning", "awaiting_accept", "transferring"].includes(transfer.status);
+  }
+
   async function answerQuickShare(accept: boolean) {
     if (!quickShareOffer || quickShareResponding) return;
     const transferId = quickShareOffer.transferId;
@@ -1032,6 +1034,27 @@
   }
 
   async function handleCancelTransfer(transferId: string) {
+    if (transferId.startsWith("quick-send-")) {
+      if (quickShareCanceling) return;
+      quickShareCanceling = transferId;
+      try {
+        await cancelTransfer(transferId);
+        if (quickShare) {
+          const canceled = (item: TransferSummary): TransferSummary =>
+            item.transferId === transferId ? { ...item, status: "canceled", detail: "Transfer canceled." } : item;
+          quickShare = {
+            ...quickShare,
+            outgoing: quickShare.outgoing && canceled(quickShare.outgoing),
+            transfers: quickShare.transfers?.map(canceled)
+          };
+        }
+      } catch (error) {
+        statusLine = unwrapError(error, "Unable to stop the transfer.");
+      } finally {
+        quickShareCanceling = "";
+      }
+      return;
+    }
     try {
       await cancelTransfer(transferId);
       transfers = transfers.map((transfer) =>
@@ -1596,14 +1619,21 @@
               {#if transfer.status === "awaiting_accept"}
                 <p role="status">Match code <strong>{transfer.verificationCode}</strong> and accept on the receiving device.</p>
               {:else if transfer.status === "scanning"}
-                <p role="status">Preparing {transfer.displayName}…</p>
+                <p role="status">Connecting to {transfer.peerName}…</p>
               {:else if transfer.status === "transferring"}
-                <p role="status">Sending {transfer.displayName} · {transfer.progressPct}%</p>
+                <p role="status">{transfer.detail || `Sending ${transfer.displayName ?? "files"} · ${transfer.progressPct}%`}</p>
                 <div class="progress-track"><span style:width={`${transfer.progressPct}%`}></span></div>
               {:else if transfer.status === "completed"}
                 <p role="status">Sent to {transfer.peerName}.</p>
+              {:else if transfer.status === "canceled"}
+                <p role="status">Transfer canceled.</p>
               {:else}
                 <p role="alert">{transfer.detail || "Quick Share transfer failed."}</p>
+              {/if}
+              {#if canCancelQuickShare(transfer)}
+                <button class="soft-button" disabled={Boolean(quickShareCanceling)} on:click={() => handleCancelTransfer(transfer.transferId)}>
+                  Cancel
+                </button>
               {/if}
             {/if}
             {#if loading}
@@ -1720,6 +1750,11 @@
                       </span>
                     </div>
                     <div class="inline-actions">
+                      {#if canCancelQuickShare(transfer)}
+                        <button class="soft-button" disabled={Boolean(quickShareCanceling)} on:click={() => handleCancelTransfer(transfer.transferId)}>
+                          Cancel
+                        </button>
+                      {/if}
                       {#if controllable(transfer) && transfer.direction === "outgoing" && (transfer.status === "awaiting_accept" || transfer.status === "accepted")}
                         <button class="soft-button" on:click={() => handleCancelTransfer(transfer.transferId)}>
                           Cancel
@@ -1831,6 +1866,11 @@
                       </span>
                     </div>
                   <div class="inline-actions">
+                    {#if canCancelQuickShare(transfer)}
+                      <button class="soft-button" disabled={Boolean(quickShareCanceling)} on:click={() => handleCancelTransfer(transfer.transferId)}>
+                        Cancel
+                      </button>
+                    {/if}
                     {#if controllable(transfer) && transfer.direction === "outgoing" && (transfer.status === "awaiting_accept" || transfer.status === "accepted")}
                       <button class="soft-button" on:click={() => handleCancelTransfer(transfer.transferId)}>
                         Cancel

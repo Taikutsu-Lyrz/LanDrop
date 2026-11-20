@@ -27,9 +27,9 @@ pub async fn get_quick_share_snapshot(app: AppHandle, discover: Option<bool>) ->
         let state = app.state::<AppState>();
         let receiver = receiver.as_mut()?;
         let devices = if discover == Some(true) {
-            receiver.devices(&state).await.unwrap_or_default()
+            receiver.devices(&state, false).await.unwrap_or_default()
         } else {
-            Vec::new()
+            Default::default()
         };
         let snapshot = receiver.snapshot(state.receive_enabled().await, &state).await;
         Some(serde_json::json!({ "snapshot": snapshot, "devices": devices }))
@@ -549,6 +549,19 @@ pub async fn cancel_transfer(
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if transfer_id.starts_with("quick-send-") || transfer_id.starts_with("quick-share-") {
+        use tauri::Manager;
+        let receiver = app.state::<crate::quick_share::QuickShareState>();
+        receiver
+            .lock()
+            .await
+            .as_mut()
+            .ok_or("Quick Share is unavailable")?
+            .cancel_transfer(&transfer_id)
+            .await?;
+        return Ok(());
+    }
     transfer::control::cancel_transfer(state.inner().clone(), app, transfer_id).await
 }
 

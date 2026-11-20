@@ -2,8 +2,8 @@
 
 ### Experimental Quick Share on Windows
 
-LanDrop for Windows and the WinLook pill can receive files sent from Android's
-built-in Quick Share menu over the same Wi-Fi. The prototype uses a separate Python environment
+LanDrop for Windows and the WinLook pill can exchange files with Android's
+built-in Quick Share menu. The prototype uses a separate Python environment
 with MultiDrop's Quick Share backend. Set it up from PowerShell with Python
 3.11 or newer and Git installed.
 
@@ -11,7 +11,10 @@ with MultiDrop's Quick Share backend. Set it up from PowerShell with Python
 $quickShareEnv = Join-Path $env:LOCALAPPDATA 'LanDrop\quick-share'
 python -m venv $quickShareEnv
 $env:LANDROP_QUICK_SHARE_PYTHON = Join-Path $quickShareEnv 'Scripts\python.exe'
-& $env:LANDROP_QUICK_SHARE_PYTHON -m pip install 'git+https://github.com/digitaldanis/multidrop.git@60119f5d32ae2c68ca755c04776e0d62b6a43489'
+& $env:LANDROP_QUICK_SHARE_PYTHON -m pip install `
+  'git+https://github.com/digitaldanis/multidrop.git@60119f5d32ae2c68ca755c04776e0d62b6a43489' `
+  'bleak>=3.1,<4' 'winrt-Windows.Devices.WiFiDirect' 'winrt-Windows.Security.Credentials' `
+  'winrt-Windows.Devices.Bluetooth.Rfcomm' 'winrt-Windows.Networking' 'winrt-Windows.Networking.Sockets'
 ```
 
 Launch LanDrop from that PowerShell session, or launch WinLook with this LanDrop
@@ -31,6 +34,14 @@ devices** on the Send tab. In WinLook, drop files on the pill and choose the
 Quick Share device. If the phone is discoverable in LanDrop on the same
 network, its LanDrop name can label an anonymous Quick Share broadcast.
 Otherwise anonymous phones appear as **Nearby phone**.
+
+With Bluetooth enabled, choose the device marked **Bluetooth** to connect
+when a LAN connection is unavailable. Windows can send or receive over Bluetooth
+and can negotiate a temporary direct Wi-Fi link with compatible Quick Share
+peers. If a direct Wi-Fi link cannot be negotiated, Bluetooth transfers are
+limited to 64 KB. Windows removes the temporary network connection when the
+transfer finishes. Availability depends on Bluetooth peripheral support, the
+Wi-Fi adapter, and the Android Quick Share version.
 
 In LanDrop for Android, select one or more files and tap **Share with Quick
 Share**. Choose **Quick Share** from Android's share menu. Android handles

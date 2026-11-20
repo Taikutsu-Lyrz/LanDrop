@@ -52,6 +52,7 @@ export type QuickShareDevice = {
   ip: string;
   port: number;
   source: "quickShare";
+  bluetoothOnly?: boolean;
 };
 
 export type NearbyDevice = PeerDevice | (QuickShareDevice & {
@@ -81,6 +82,9 @@ export type LocalAdapter = {
 };
 
 export type TransferSummary = {
+  displayName?: string;
+  verificationCode?: string | null;
+  detail?: string | null;
   transferId: string;
   peerName: string;
   direction: TransferDirection;

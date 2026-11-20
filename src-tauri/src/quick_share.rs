@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -13,7 +14,11 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-use crate::{app::AppState, types::PeerDevice};
+use crate::{
+    app::AppState,
+    discovery::adapter::AdapterKind,
+    types::{LocalAdapterStatus, PeerDevice},
+};
 
 const MAX_REPLY: u64 = 256 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -28,6 +33,8 @@ pub struct QuickShare {
     last_outcome: String,
     last_send_outcome: String,
     sender_names: Vec<(String, String)>,
+    direct_addresses: Vec<String>,
+    refresh_direct_at: Instant,
 }
 
 impl QuickShare {
@@ -47,6 +54,8 @@ impl QuickShare {
             last_outcome: String::new(),
             last_send_outcome: String::new(),
             sender_names: Vec::new(),
+            direct_addresses: Vec::new(),
+            refresh_direct_at: Instant::now(),
         })
     }
 
@@ -58,9 +67,13 @@ impl QuickShare {
             return Value::Null;
         }
 
+        if visible {
+            self.refresh_direct_addresses(state).await;
+        }
         let mut snapshot = match self
             .query(json!({
-                "action": "snapshot", "visible": visible, "deviceName": state.device_name().await
+                "action": "snapshot", "visible": visible, "deviceName": state.device_name().await,
+                "directAddresses": self.direct_addresses
             }))
             .await
         {
@@ -107,9 +120,14 @@ impl QuickShare {
         Ok(())
     }
 
-    pub async fn devices(&mut self, state: &AppState) -> Result<Vec<Value>, String> {
+    pub async fn devices(&mut self, state: &AppState, refresh: bool) -> Result<Vec<Value>, String> {
         self.ensure_started()?;
-        let mut result = self.query(json!({ "action": "devices" })).await?;
+        self.refresh_direct_addresses(state).await;
+        let mut result = self
+            .query(json!({
+                "action": "devices", "directAddresses": self.direct_addresses, "refresh": refresh
+            }))
+            .await?;
         let mut devices: Vec<Value> =
             serde_json::from_value(result["devices"].take()).map_err(|error| error.to_string())?;
         let local_peers = state.peers().await;
@@ -122,6 +140,23 @@ impl QuickShare {
             }
         }
         Ok(devices)
+    }
+
+    async fn refresh_direct_addresses(&mut self, state: &AppState) {
+        if Instant::now() < self.refresh_direct_at {
+            return;
+        }
+        self.direct_addresses = state
+            .refresh_local_adapters()
+            .await
+            .into_iter()
+            .filter(|adapter| {
+                adapter.adapter_kind == AdapterKind::WifiDirect
+                    && adapter.status == LocalAdapterStatus::Active
+            })
+            .flat_map(|adapter| adapter.ipv4_addresses)
+            .collect();
+        self.refresh_direct_at = Instant::now() + Duration::from_secs(3);
     }
 
     /// Phones that hide their Quick Share name often run LanDrop too, under a real name.
@@ -174,6 +209,11 @@ impl QuickShare {
             .await
     }
 
+    pub async fn cancel_transfer(&mut self, transfer_id: &str) -> Result<Value, String> {
+        self.query(json!({ "action": "cancelTransfer", "transferId": transfer_id }))
+            .await
+    }
+
     pub async fn respond(
         &mut self,
         transfer_id: &str,
@@ -221,12 +261,18 @@ struct Receiver {
     _process: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    bootstrapped: bool,
 }
 
 impl Receiver {
     fn start(python: &Path, folder: &Path) -> std::io::Result<Self> {
         let mut child = Command::new(python)
-            .args(["-I", "-u", "-c", include_str!("quick_share_receiver.py")])
+            .args([
+                "-I",
+                "-u",
+                "-c",
+                "import base64, sys; exec(compile(base64.b64decode(sys.stdin.buffer.readline()), '<LanDrop Quick Share>', 'exec'))",
+            ])
             .arg(folder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -237,11 +283,18 @@ impl Receiver {
         Ok(Self {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
+            bootstrapped: false,
             _process: child,
         })
     }
 
     async fn exchange(&mut self, request: Value) -> std::io::Result<Value> {
+        if !self.bootstrapped {
+            let mut script = STANDARD.encode(include_bytes!("quick_share_receiver.py"));
+            script.push('\n');
+            self.input.write_all(script.as_bytes()).await?;
+            self.bootstrapped = true;
+        }
         let mut data = serde_json::to_vec(&request)?;
         data.push(b'\n');
         self.input.write_all(&data).await?;
