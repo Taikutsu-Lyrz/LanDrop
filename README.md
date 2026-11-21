@@ -24,6 +24,13 @@ The transfer screens show progress and speed and expose pause, resume, and cance
 
 Select one or more files and tap **Share with Quick Share**, then choose **Quick Share** in Android's share menu. Android handles the transfer and any incoming Quick Share offers. Files received through Android's Quick Share can be selected again with LanDrop's system file picker.
 
+## Windows
+
+- On first launch, choose a theme, display language, and receive folder. Saved profiles keep their existing settings.
+- Open **Settings > Theme and language** to follow the Windows display language or choose English, Dari, Japanese, Spanish, Turkish, or Portuguese. Dari uses a right-to-left layout. **Settings > Preferences** lets you pin and reorder Settings sections.
+- In **Receive**, choose **Downloads/LanDrop**, pick another folder, or ask before saving. The setting applies to LanDrop and LocalSend. Quick Share uses **Downloads/LanDrop Quick Share**.
+- The **Send** and **Receive** tabs show separate histories with up to 20 recent transfers each.
+
 ## Experimental Quick Share on Windows
 
 LanDrop for Windows and the WinLook pill can exchange files with Android's

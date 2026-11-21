@@ -50,6 +50,7 @@ pub struct AppSettings {
     pub remote_auto_port_mapping: bool,
     pub remote_listen_port: u16,
     pub theme: ThemePreference,
+    pub onboarding_complete: bool,
 }
 
 pub const MIN_CONCURRENT_FILE_STREAMS: u16 = 1;
@@ -84,6 +85,20 @@ impl Default for AppSettings {
             remote_auto_port_mapping: true,
             remote_listen_port: 50502,
             theme: ThemePreference::System,
+            // A saved profile from before onboarding shipped is already configured.
+            onboarding_complete: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppSettings, ThemePreference};
+
+    #[test]
+    fn an_existing_profile_skips_onboarding() {
+        let settings: AppSettings = serde_json::from_str(r#"{"theme":"oled"}"#).unwrap();
+        assert!(settings.onboarding_complete);
+        assert!(matches!(settings.theme, ThemePreference::Oled));
     }
 }

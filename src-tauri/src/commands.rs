@@ -18,6 +18,13 @@ pub async fn get_app_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
 }
 
 #[tauri::command]
+pub async fn complete_onboarding(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let settings = state.complete_onboarding().await?;
+    events::emit_settings_updated(&app, &settings)?;
+    Ok(settings)
+}
+
+#[tauri::command]
 pub async fn get_quick_share_snapshot(app: AppHandle, discover: Option<bool>) -> Option<serde_json::Value> {
     #[cfg(windows)]
     {
@@ -87,6 +94,43 @@ pub async fn respond_to_quick_share(app: AppHandle, transfer_id: String, accept:
 #[tauri::command]
 pub async fn get_platform_capabilities() -> Result<PlatformCapabilities, String> {
     Ok(platform_capabilities())
+}
+
+#[tauri::command]
+pub fn get_system_language_tags() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::ptr;
+        use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+
+        let mut count = 0;
+        let mut size = 0;
+        // The first call sizes the null-separated buffer. The second call
+        // writes the preferred Windows display languages in preference order.
+        let sized = unsafe {
+            GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, ptr::null_mut(), &mut size)
+        };
+        if sized == 0 || size == 0 {
+            return Vec::new();
+        }
+        let mut buffer = vec![0u16; size as usize];
+        let filled = unsafe {
+            GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer.as_mut_ptr(), &mut size)
+        };
+        if filled == 0 {
+            return Vec::new();
+        }
+        buffer
+            .split(|unit| *unit == 0)
+            .take(count as usize)
+            .filter(|tag| !tag.is_empty())
+            .filter_map(|tag| String::from_utf16(tag).ok())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 #[tauri::command]
@@ -331,6 +375,34 @@ pub async fn set_default_receive_folder(
     let settings = state.set_default_receive_folder(folder).await;
     events::emit_settings_updated(&app, &settings)?;
     Ok(settings)
+}
+
+#[tauri::command]
+#[cfg(target_os = "windows")]
+pub async fn use_downloads_receive_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    use tauri::Manager;
+
+    let folder = app
+        .path()
+        .download_dir()
+        .map_err(|error| error.to_string())?
+        .join("LanDrop");
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|error| error.to_string())?;
+    set_default_receive_folder(app, state, Some(folder.to_string_lossy().into_owned())).await
+}
+
+#[tauri::command]
+#[cfg(not(target_os = "windows"))]
+pub async fn use_downloads_receive_folder(
+    _app: AppHandle,
+    _state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    Err("The Downloads receive preset is unavailable on this platform.".to_string())
 }
 
 #[tauri::command]

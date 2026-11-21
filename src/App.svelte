@@ -17,6 +17,7 @@
   import DirectWifi from "./lib/components/DirectWifi.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import IncomingTransferDialog from "./lib/components/IncomingTransferDialog.svelte";
+  import Onboarding from "./lib/components/Onboarding.svelte";
   import {
     addManualPeer,
     addRemotePeer,
@@ -25,6 +26,7 @@
     clearSendDraft,
     clearTransferHistory,
     clearTrustedDevices,
+    completeOnboarding,
     configureDirectLan,
     createOverlayInvite,
     createRemoteInvite,
@@ -60,7 +62,8 @@
     setRemoteAccessEnabled,
     setRemoteAutoPortMapping,
     setThemePreference,
-    untrustDevice
+    untrustDevice,
+    useDownloadsReceiveFolder
   } from "./lib/api/commands";
   import {
     listenDevicesUpdated,
@@ -83,13 +86,17 @@
     TransferSummary
   } from "./lib/api/types";
   import { formatAdapterKind, formatBytes, formatMbps } from "./lib/utils/format";
+  import LanguagePicker from "./lib/components/LanguagePicker.svelte";
   import {
     getInitialLanguage,
     initializeI18n,
+    resolveAppLanguage,
     setAppLanguage,
+    setSystemLanguageTags,
     translateText,
     supportedLanguages,
-    type AppLanguage
+    type AppLanguage,
+    type AppLanguagePreference
   } from "./lib/i18n";
 
   type SettingsPage = "home" | "appearance" | "remote" | "network" | "trusted" | "performance" | "device" | "preferences" | "wifi" | "shortcuts";
@@ -184,11 +191,13 @@
     try { directWifiHost = await invoke<DirectWifiSummary>("direct_wifi", {action: "status"}); }
     catch { directWifiHost = null; }
   }
-  function settingsDetails(id: SettingsPage, settings: AppSettings | null, appLanguage: AppLanguage, remoteAccessStatus: RemoteAccessStatus, localAdapters: LocalAdapter[], directWifiHost: DirectWifiSummary | null): string {
+  function settingsDetails(id: SettingsPage, settings: AppSettings | null, preference: AppLanguagePreference, appLanguage: AppLanguage, remoteAccessStatus: RemoteAccessStatus, localAdapters: LocalAdapter[], directWifiHost: DirectWifiSummary | null): string {
     switch (id) {
       case "appearance": {
         const theme = {system: "System", light: "Light", dark: "Dark", oled: "OLED"}[settings?.theme ?? "system"];
-        return `${translateText(theme, appLanguage)} • ${supportedLanguages.find((language) => language.code === appLanguage)?.label}`;
+        const name = supportedLanguages.find((language) => language.code === appLanguage)?.label;
+        const language = preference === "system" ? `${translateText("System default", appLanguage)} (${name})` : name;
+        return `${translateText(theme, appLanguage)} • ${language}`;
       }
       case "remote": return remoteAccessStatus.message;
       case "wifi": {
@@ -250,6 +259,7 @@
   let refreshing = false;
   let sendingOffer = false;
   let respondingToIncoming = false;
+  let changingReceiveFolder = false;
   let manualPeerBusy = false;
   let identityBusy = false;
   let pairCodeInput = "";
@@ -278,7 +288,8 @@
   let diagnosticsReport = "";
   let statusLine: string | string[] = "Starting LanDrop.";
   let platformCapabilities: PlatformCapabilities | null = null;
-  let appLanguage: AppLanguage = getInitialLanguage();
+  let appLanguage: AppLanguagePreference = getInitialLanguage();
+  let effectiveAppLanguage = resolveAppLanguage(appLanguage);
 
   $: nearbyDevices = [
     ...devices,
@@ -291,7 +302,8 @@
   $: selectedQuickShare = selectedDevice !== null && "source" in selectedDevice;
   $: receiveEnabled = settings?.receiveEnabled ?? false;
   $: allTransfers = [...(quickShare?.transfers ?? []).slice().reverse(), ...transfers];
-  $: recentTransfers = allTransfers.slice(0, 6);
+  $: outgoingTransfers = allTransfers.filter((transfer) => transfer.direction === "outgoing").slice(0, 20);
+  $: incomingTransfers = allTransfers.filter((transfer) => transfer.direction === "incoming").slice(0, 20);
   $: stagedItems = sendDraft?.topLevelItems.slice(0, 6) ?? [];
   $: usesPairCode =
     !!selectedDevice && "requiresPairCode" in selectedDevice &&
@@ -315,6 +327,12 @@
     let quickShareTimer: number | undefined;
     let mounted = true;
     const stopI18n = initializeI18n(appLanguage);
+    const syncSystemLanguage = () => {
+      if (appLanguage === "system") void refreshSystemLanguage();
+    };
+    window.addEventListener("languagechange", syncSystemLanguage);
+    window.addEventListener("focus", syncSystemLanguage);
+    syncSystemLanguage();
 
     async function pollQuickShare() {
       try {
@@ -424,6 +442,8 @@
 
     return () => {
       mounted = false;
+      window.removeEventListener("languagechange", syncSystemLanguage);
+      window.removeEventListener("focus", syncSystemLanguage);
       if (quickShareTimer !== undefined) window.clearTimeout(quickShareTimer);
       if (refreshTimer) {
         window.clearInterval(refreshTimer);
@@ -451,6 +471,15 @@
     if (bootstrap.settings.remoteAccessEnabled) {
       void restoreRemoteInviteIfNeeded();
     }
+  }
+
+  async function chooseOnboardingFolder() {
+    const nextSettings = await pickDefaultReceiveFolder();
+    if (nextSettings) settings = nextSettings;
+  }
+
+  async function finishOnboarding() {
+    settings = await completeOnboarding();
   }
 
   async function restoreRemoteInviteIfNeeded() {
@@ -944,22 +973,30 @@
     }
   }
 
-  function handleLanguageChange(language: AppLanguage) {
+  async function refreshSystemLanguage() {
+    const tags = await invoke<string[]>("get_system_language_tags").catch(() => []);
+    effectiveAppLanguage = setSystemLanguageTags(tags);
+  }
+
+  function handleLanguageChange(language: AppLanguagePreference) {
     appLanguage = language;
-    setAppLanguage(language);
+    effectiveAppLanguage = setAppLanguage(language);
+    if (language === "system") void refreshSystemLanguage();
     statusLine = "Language updated.";
   }
 
-  async function handleThemeChange(theme: AppSettings["theme"]) {
+  async function handleThemeChange(theme: AppSettings["theme"]): Promise<boolean> {
     if (!settings) {
-      return;
+      return false;
     }
 
     try {
       settings = await setThemePreference(theme);
       statusLine = `Theme set to ${theme}.`;
+      return true;
     } catch (error) {
       statusLine = unwrapError(error, "Unable to change the theme.");
+      return false;
     }
   }
 
@@ -1124,20 +1161,53 @@
       statusLine = "Default receive folder picking is not available in this Android build yet.";
       return;
     }
+    if (changingReceiveFolder) return;
 
-    const nextSettings = await pickDefaultReceiveFolder();
-    if (!nextSettings) {
-      statusLine = "Default receive folder was not changed.";
-      return;
+    changingReceiveFolder = true;
+    try {
+      const nextSettings = await pickDefaultReceiveFolder();
+      if (!nextSettings) {
+        statusLine = "Default receive folder was not changed.";
+        return;
+      }
+
+      settings = nextSettings;
+      statusLine = "Default receive folder updated.";
+    } catch (error) {
+      statusLine = unwrapError(error, "Default receive folder was not changed.");
+    } finally {
+      changingReceiveFolder = false;
     }
+  }
 
-    settings = nextSettings;
-    statusLine = "Default receive folder updated.";
+  async function handleUseDownloadsReceiveFolder(): Promise<boolean> {
+    if (changingReceiveFolder) return false;
+
+    changingReceiveFolder = true;
+    try {
+      settings = await useDownloadsReceiveFolder();
+      statusLine = "Default receive folder updated.";
+      return true;
+    } catch (error) {
+      statusLine = unwrapError(error, "Default receive folder was not changed.");
+      return false;
+    } finally {
+      changingReceiveFolder = false;
+    }
   }
 
   async function handleClearDefaultReceiveFolder() {
-    settings = await setDefaultReceiveFolder(null);
-    statusLine = "Default receive folder cleared.";
+    if (changingReceiveFolder) return;
+
+    changingReceiveFolder = true;
+    try {
+      settings = await setDefaultReceiveFolder(null);
+      statusLine = "Default receive folder cleared.";
+    } catch (error) {
+      statusLine = unwrapError(error, "Default receive folder was not changed.");
+    } finally {
+      changingReceiveFolder = false;
+    }
   }
 
   async function handleAdapterDrop(targetAdapterId: string) {
@@ -1486,6 +1556,18 @@
   }
 </script>
 
+{#if platformCapabilities?.platform === "windows" && settings?.onboardingComplete === false}
+  <Onboarding
+    {settings}
+    preference={appLanguage}
+    effectiveLanguage={effectiveAppLanguage}
+    changeLanguage={handleLanguageChange}
+    changeTheme={handleThemeChange}
+    chooseFolder={chooseOnboardingFolder}
+    useDownloads={handleUseDownloadsReceiveFolder}
+    finish={finishOnboarding}
+  />
+{:else}
 <div class:mobile-shell={isMobileShell} class="app-shell">
   <aside class="sidebar">
     <div class="brand-block">
@@ -1711,19 +1793,18 @@
           <section class="content-card">
             <div class="section-header">
               <div>
-                <h2>Transfers</h2>
-                <p>Recent activity on this device.</p>
+                <h2>Send history</h2>
               </div>
               {#if allTransfers.length > 0}
                 <button class="soft-button" on:click={handleClearHistory}>Clear</button>
               {/if}
             </div>
 
-            {#if recentTransfers.length === 0}
+            {#if outgoingTransfers.length === 0}
               <div class="empty-state">No transfers yet.</div>
             {:else}
               <div class="transfer-stack">
-                {#each recentTransfers as transfer}
+                {#each outgoingTransfers as transfer (transfer.transferId)}
                   <article class="transfer-item">
                     <div class="transfer-line">
                       <div>
@@ -1827,19 +1908,44 @@
           </div>
         </section>
 
+        {#if platformCapabilities?.platform === "windows"}
+          <section class="content-card">
+            <div class="section-header">
+              <div>
+                <h2>Save location</h2>
+                <p dir={settings?.defaultReceiveFolder ? "ltr" : undefined}>
+                  {settings?.defaultReceiveFolder ?? "Ask every time"}
+                </p>
+              </div>
+            </div>
+            <div class="inline-actions">
+              <button class="soft-button" disabled={changingReceiveFolder} on:click={handleUseDownloadsReceiveFolder}>
+                Downloads/LanDrop
+              </button>
+              <button class="soft-button" disabled={changingReceiveFolder} on:click={handlePickDefaultReceiveFolder}>
+                Choose another folder
+              </button>
+              {#if settings?.defaultReceiveFolder}
+                <button class="soft-button" disabled={changingReceiveFolder} on:click={handleClearDefaultReceiveFolder}>
+                  Ask every time
+                </button>
+              {/if}
+            </div>
+          </section>
+        {/if}
+
         <section class="content-card">
           <div class="section-header">
             <div>
-              <h2>Recent transfers</h2>
-              <p>Completed, active, and failed transfers show up here.</p>
+              <h2>Receive history</h2>
             </div>
           </div>
 
-          {#if recentTransfers.length === 0}
+          {#if incomingTransfers.length === 0}
             <div class="empty-state">No transfer activity yet.</div>
           {:else}
             <div class="transfer-stack">
-              {#each recentTransfers as transfer}
+              {#each incomingTransfers as transfer (transfer.transferId)}
                 <article class="transfer-item">
                     <div class="transfer-line">
                       <div>
@@ -2034,14 +2140,7 @@
                 <p>Choose the language used by LanDrop.</p>
               </div>
             </div>
-            <label class="field-block">
-              <span>Language</span>
-              <select class="text-input" value={appLanguage} on:change={(event) => handleLanguageChange(event.currentTarget.value as AppLanguage)}>
-                {#each supportedLanguages as language}
-                  <option data-i18n-skip lang={language.code} value={language.code}>{language.label}</option>
-                {/each}
-              </select>
-            </label>
+            <LanguagePicker preference={appLanguage} effectiveLanguage={effectiveAppLanguage} changeLanguage={handleLanguageChange} />
           </section>
           {/if}
 
@@ -2211,11 +2310,16 @@
             </div>
 
             <div class="inline-actions">
-              <button class="primary-button" on:click={handlePickDefaultReceiveFolder}>
+              {#if platformCapabilities?.platform === "windows"}
+                <button class="soft-button" disabled={changingReceiveFolder} on:click={handleUseDownloadsReceiveFolder}>
+                  Downloads/LanDrop
+                </button>
+              {/if}
+              <button class="primary-button" disabled={changingReceiveFolder} on:click={handlePickDefaultReceiveFolder}>
                 Choose folder
               </button>
               {#if settings?.defaultReceiveFolder}
-                <button class="soft-button" on:click={handleClearDefaultReceiveFolder}>
+                <button class="soft-button" disabled={changingReceiveFolder} on:click={handleClearDefaultReceiveFolder}>
                   Ask every time
                 </button>
               {/if}
@@ -2652,7 +2756,7 @@
               {#each settingsNavigation as page}
                 <button class="settings-category" on:click={() => openSettingsPage(page.id)}>
                   <span class="settings-category-icon"><Icon name={settingsIcon(page.id)} /></span>
-                  <span class="settings-category-label"><strong>{page.title}</strong><span class="muted-line">{settingsDetails(page.id, settings, appLanguage, remoteAccessStatus, localAdapters, directWifiHost)}</span></span>
+                  <span class="settings-category-label"><strong>{page.title}</strong><span class="muted-line">{settingsDetails(page.id, settings, appLanguage, effectiveAppLanguage, remoteAccessStatus, localAdapters, directWifiHost)}</span></span>
                   <span class="settings-chevron" aria-hidden="true">›</span>
                 </button>
               {/each}
@@ -2695,6 +2799,7 @@
     {/if}
   </main>
 </div>
+{/if}
 
 {#if quickShareOffer}
   <IncomingTransferDialog

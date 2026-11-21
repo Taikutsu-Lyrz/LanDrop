@@ -146,6 +146,10 @@ impl ParallelIncomingTransferSession {
 impl AppState {
     pub fn new() -> Self {
         let mut settings = AppSettings::default();
+        #[cfg(windows)]
+        {
+            settings.onboarding_complete = false;
+        }
         if let Ok(device_name) = env::var("COMPUTERNAME") {
             if !device_name.trim().is_empty() {
                 settings.device_name = device_name;
@@ -437,6 +441,21 @@ impl AppState {
         drop(settings);
         self.persist_state_background();
         next
+    }
+
+    pub async fn complete_onboarding(&self) -> Result<AppSettings, String> {
+        {
+            let mut settings = self.inner.settings.write().await;
+            if settings.onboarding_complete {
+                return Ok(settings.clone());
+            }
+            settings.onboarding_complete = true;
+        }
+        if let Err(error) = self.persist_state_snapshot().await {
+            self.inner.settings.write().await.onboarding_complete = false;
+            return Err(error);
+        }
+        Ok(self.inner.settings.read().await.clone())
     }
 
     pub async fn set_concurrent_file_streams(&self, count: u16) -> AppSettings {

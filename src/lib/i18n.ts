@@ -5,6 +5,7 @@ import portugueseLocale from "../../locales/pt.json";
 import turkishLocale from "../../locales/tr.json";
 
 export type AppLanguage = "en" | "prs-AF" | "ja" | "es" | "tr" | "pt";
+export type AppLanguagePreference = AppLanguage | "system";
 export const supportedLanguages: {code: AppLanguage; label: string}[] = [
   {code: "en", label: "English"}, {code: "prs-AF", label: "دری"},
   {code: "ja", label: "日本語"}, {code: "es", label: "Español"}, {code: "tr", label: "Türkçe"}, {code: "pt", label: "Português"}
@@ -36,7 +37,9 @@ for (const [language, locale] of [["prs-AF", dariLocale], ["ja", japaneseLocale]
   localeMaps.set(language, {phrases, templates});
 }
 
+let currentPreference: AppLanguagePreference = "system";
 let currentLanguage: AppLanguage = "en";
+let preferredSystemLanguages: readonly string[] | undefined;
 let observer: MutationObserver | null = null;
 const originalText = new WeakMap<Text, string>();
 const renderedText = new WeakMap<Text, string>();
@@ -190,28 +193,61 @@ function renderDocument(force = false) {
   }
 }
 
-export function getInitialLanguage(): AppLanguage {
+function browserLanguageTags(): readonly string[] {
+  if (typeof window === "undefined" || !window.navigator) return [];
+  const { languages, language } = window.navigator;
+  return languages?.length ? languages : language ? [language] : [];
+}
+
+export function resolveAppLanguage(
+  preference: AppLanguagePreference,
+  systemLanguageTags: readonly string[] = preferredSystemLanguages ?? browserLanguageTags()
+): AppLanguage {
+  if (preference !== "system") return preference;
+  for (const tag of systemLanguageTags) {
+    const base = tag.trim().split(/[-_]/, 1)[0].toLowerCase();
+    if (base === "prs" || base === "fa" || base === "fas" || base === "per") return "prs-AF";
+    const match = supportedLanguages.find(({code}) => code === base);
+    if (match) return match.code;
+  }
+  return "en";
+}
+
+export function getInitialLanguage(): AppLanguagePreference {
   if (typeof window === "undefined") {
-    return "en";
+    return "system";
   }
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
-    return supportedLanguages.find((language) => language.code === saved)?.code ?? "en";
-  } catch { return "en"; }
+    return supportedLanguages.find((language) => language.code === saved)?.code ?? "system";
+  } catch { return "system"; }
 }
 
-export function setAppLanguage(language: AppLanguage) {
-  currentLanguage = language;
+function refreshLanguage(): AppLanguage {
+  const next = resolveAppLanguage(currentPreference);
+  if (next !== currentLanguage) {
+    currentLanguage = next;
+    if (typeof document !== "undefined") renderDocument(true);
+  }
+  return currentLanguage;
+}
+
+export function setSystemLanguageTags(tags: readonly string[]): AppLanguage {
+  preferredSystemLanguages = tags.length ? tags : undefined;
+  return refreshLanguage();
+}
+
+export function setAppLanguage(preference: AppLanguagePreference): AppLanguage {
+  currentPreference = preference;
   if (typeof window !== "undefined") {
-    try { window.localStorage.setItem(STORAGE_KEY, language); } catch { /* Session language still works. */ }
+    try { window.localStorage.setItem(STORAGE_KEY, preference); } catch { /* Session language still works. */ }
   }
-  if (typeof document !== "undefined") {
-    renderDocument(true);
-  }
+  return refreshLanguage();
 }
 
-export function initializeI18n(language: AppLanguage = getInitialLanguage()): () => void {
-  currentLanguage = language;
+export function initializeI18n(preference: AppLanguagePreference = getInitialLanguage()): () => void {
+  currentPreference = preference;
+  currentLanguage = resolveAppLanguage(preference);
   renderDocument(true);
 
   observer?.disconnect();

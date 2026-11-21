@@ -171,6 +171,7 @@
     "Busy": "Meşgul",
     "Back": "Geri",
     "Finish setup": "Kurulumu bitir",
+    "Unable to finish setup.": "Kurulum tamamlanamadı.",
     "System default": "Sistem varsayılanı",
     "Follow device theme": "Cihaz temasını kullan"
   },

@@ -93,7 +93,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             wifi_direct::direct_wifi,
             commands::get_app_bootstrap,
+            commands::complete_onboarding,
             commands::get_platform_capabilities,
+            commands::get_system_language_tags,
             commands::get_diagnostics_report,
             commands::refresh_discovery,
             commands::set_receive_enabled,
@@ -113,6 +115,7 @@ pub fn run() {
             commands::set_theme_preference,
             commands::set_concurrent_file_streams,
             commands::set_default_receive_folder,
+            commands::use_downloads_receive_folder,
             commands::pick_default_receive_folder,
             commands::set_adapter_priority_order,
             commands::set_disabled_adapter_ids,

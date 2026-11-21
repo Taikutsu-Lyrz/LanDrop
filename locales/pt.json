@@ -171,6 +171,7 @@
     "Busy": "Ocupado",
     "Back": "Voltar",
     "Finish setup": "Concluir",
+    "Unable to finish setup.": "Não foi possível concluir a configuração.",
     "System default": "Padrão do sistema",
     "Follow device theme": "Usar o tema do dispositivo"
   },

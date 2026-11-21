@@ -158,6 +158,7 @@ export type AppSettings = {
   remoteAutoPortMapping: boolean;
   remoteListenPort: number;
   theme: ThemePreference;
+  onboardingComplete: boolean;
 };
 
 export type AppBootstrap = {

@@ -171,6 +171,7 @@
     "Busy": "مشغول",
     "Back": "بازگشت",
     "Finish setup": "پایان راه‌اندازی",
+    "Unable to finish setup.": "راه‌اندازی تکمیل نشد.",
     "System default": "پیش‌فرض سیستم",
     "Follow device theme": "پیروی از پوستهٔ دستگاه"
   },

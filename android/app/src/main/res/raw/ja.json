@@ -171,6 +171,7 @@
     "Busy": "使用中",
     "Back": "戻る",
     "Finish setup": "設定を完了",
+    "Unable to finish setup.": "設定を完了できませんでした。",
     "System default": "システムの既定",
     "Follow device theme": "端末のテーマに合わせる"
   },

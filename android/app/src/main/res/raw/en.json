@@ -171,6 +171,7 @@
     "Busy": "Busy",
     "Back": "Back",
     "Finish setup": "Finish setup",
+    "Unable to finish setup.": "Unable to finish setup.",
     "System default": "System default",
     "Follow device theme": "Follow device theme"
   },

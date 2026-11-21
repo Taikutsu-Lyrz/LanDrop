@@ -40,7 +40,8 @@ const mockBootstrap: AppBootstrap = {
     remoteAccessEnabled: false,
     remoteAutoPortMapping: true,
     remoteListenPort: 50502,
-    theme: "system"
+    theme: "system",
+    onboardingComplete: true
   },
   localAdapters: mockLocalAdapters,
   peers: [],
@@ -80,6 +81,15 @@ export async function getAppBootstrap(): Promise<AppBootstrap> {
   }
 
   return invoke<AppBootstrap>("get_app_bootstrap");
+}
+
+export async function completeOnboarding(): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    mockBootstrap.settings.onboardingComplete = true;
+    return mockBootstrap.settings;
+  }
+
+  return invoke<AppSettings>("complete_onboarding");
 }
 
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
@@ -323,6 +333,14 @@ export async function setDefaultReceiveFolder(
   }
 
   return invoke<AppSettings>("set_default_receive_folder", { folder });
+}
+
+export async function useDownloadsReceiveFolder(): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    return setDefaultReceiveFolder("Downloads/LanDrop");
+  }
+
+  return invoke<AppSettings>("use_downloads_receive_folder");
 }
 
 export async function setAdapterPriorityOrder(

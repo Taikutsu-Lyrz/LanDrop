@@ -38,6 +38,28 @@ for (const {code} of runtime.supportedLanguages) {
   }
 }
 storage.set('landrop.language', 'invalid-language');
-assert.equal(runtime.getInitialLanguage(), 'en');
+assert.equal(runtime.getInitialLanguage(), 'system');
 assert.equal(runtime.translateText('Settings', 'en'), 'Settings');
-console.log('Language switching, persistence, English fallback, whitespace and named-template interpolation passed');
+
+storage.delete('landrop.language');
+assert.equal(runtime.getInitialLanguage(), 'system', 'an unset preference follows the system');
+assert.equal(runtime.resolveAppLanguage('system', ['fr-FR', 'zh-CN']), 'en');
+for (const tag of ['prs-AF', 'FA_af', 'fas-IR', 'per']) {
+  assert.equal(runtime.resolveAppLanguage('system', [tag]), 'prs-AF', tag);
+}
+assert.equal(runtime.resolveAppLanguage('system', ['fr-CA', 'es-MX', 'ja-JP']), 'es');
+assert.equal(runtime.resolveAppLanguage('pt', ['ja-JP']), 'pt', 'a manual choice takes priority');
+
+window.navigator = {languages: ['nl-NL', 'ja-JP'], language: 'nl-NL'};
+globalThis.document = {documentElement: {dataset: {}}};
+assert.equal(runtime.setAppLanguage('system'), 'ja', 'browser preferences are the web fallback');
+assert.equal(storage.get('landrop.language'), 'system', 'resolve without overwriting the system preference');
+assert.equal(runtime.setSystemLanguageTags(['prs-AF', 'en-US']), 'prs-AF', 'native preferences take priority');
+assert.equal(document.documentElement.lang, 'prs-AF');
+assert.equal(document.documentElement.dir, 'rtl');
+assert.equal(runtime.setAppLanguage('en'), 'en');
+assert.equal(runtime.setSystemLanguageTags(['es-ES']), 'en', 'native changes never override a manual language');
+assert.equal(runtime.setAppLanguage('system'), 'es');
+assert.equal(document.documentElement.dir, 'ltr');
+assert.equal(runtime.setSystemLanguageTags([]), 'ja', 'unavailable native preferences restore the web fallback');
+console.log('Language switching, persistence, system preferences, RTL, fallback, whitespace and named-template interpolation passed');
