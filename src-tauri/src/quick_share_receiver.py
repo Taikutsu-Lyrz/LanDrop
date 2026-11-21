@@ -1515,6 +1515,7 @@ class Receiver:
 
     def devices(self, direct_addresses, refresh=False):
         now = time.monotonic()
+        wall_time = time.time()
         self.last_device_query = now
         if self.bluetooth_scan is None and not (self.sender and not self.sender.done()):
             self.bluetooth_wake.clear()
@@ -1537,6 +1538,7 @@ class Receiver:
                 "id": key, "name": name[:128], "kind": kind_name(peer.info.device_type),
                 "source": "quickShare", "anonymous": not real,
                 "ip": peer.address, "port": peer.port,
+                "lastSeenMs": int((wall_time - (now - found_at)) * 1000),
             })
         for endpoint_id, (info, _device, seen) in self.bluetooth_peers.items():
             if endpoint_id == self.endpoint or now - seen > 10:
@@ -1549,6 +1551,7 @@ class Receiver:
                 "id": key, "name": readable(info.name) or fallback_name(kind),
                 "kind": kind, "source": "quickShare", "anonymous": False,
                 "ip": "", "port": 0, "bluetoothOnly": True,
+                "lastSeenMs": int((wall_time - (now - seen)) * 1000),
             })
         return sorted(devices, key=lambda device: device["name"].casefold())
 

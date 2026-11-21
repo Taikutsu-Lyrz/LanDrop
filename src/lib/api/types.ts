@@ -53,6 +53,7 @@ export type QuickShareDevice = {
   port: number;
   source: "quickShare";
   bluetoothOnly?: boolean;
+  lastSeenMs?: number;
 };
 
 export type NearbyDevice = PeerDevice | (QuickShareDevice & {
