@@ -2773,7 +2773,7 @@
                     {#if id === "shortcuts"}
                       <span class="settings-group-label"><Icon name="settings" /><strong>More settings</strong><span class="muted-line">Subpage shortcuts</span></span>
                     {:else}
-                    <label><input type="checkbox" checked={pinnedSettings.includes(id)} on:change={(event) => savePinnedSettings(event.currentTarget.checked ? [...pinnedSettings, id] : pinnedSettings.filter((value) => value !== id))} />
+                    <label><input class="settings-checkbox" type="checkbox" checked={pinnedSettings.includes(id)} on:change={(event) => savePinnedSettings(event.currentTarget.checked ? [...pinnedSettings, id] : pinnedSettings.filter((value) => value !== id))} />
                       <Icon name={settingsIcon(id)} />
                       {reorderablePages.find((page) => page.id === id)?.title}
                     </label>

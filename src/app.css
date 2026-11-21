@@ -1770,7 +1770,40 @@ html[data-theme="light"] .app-shell.mobile-shell .sidebar-nav {
 .settings-preferences { display: grid; gap: 12px; margin-block: 20px; }
 .settings-preference-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-block: 12px; border-bottom: 1px solid var(--border); }
 .settings-preference-row label { display: flex; align-items: center; gap: 12px; cursor: pointer; }
-.settings-preference-row input { accent-color: var(--accent); width: 20px; height: 20px; }
+.settings-checkbox {
+  appearance: none;
+  display: grid;
+  place-content: center;
+  flex: 0 0 21px;
+  width: 21px;
+  height: 21px;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel-raised);
+  color: var(--panel);
+  cursor: pointer;
+}
+.settings-checkbox::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+  visibility: hidden;
+}
+.settings-checkbox:checked {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+.settings-checkbox:checked::after { visibility: visible; }
+.settings-preference-row label:hover .settings-checkbox { border-color: var(--accent-strong); }
+.settings-checkbox:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (forced-colors: active) {
+  .settings-checkbox { appearance: auto; }
+  .settings-checkbox::after { content: none; }
+}
 
 .settings-page-stack { display: grid; align-items: start; overflow-x: clip; }
 .settings-page { grid-area: 1 / 1; min-width: 0; }
