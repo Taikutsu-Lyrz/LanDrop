@@ -42,6 +42,11 @@ impl QuickShare {
         let python = std::env::var_os("LANDROP_QUICK_SHARE_PYTHON")
             .map(PathBuf::from)
             .or_else(|| {
+                let executable = std::env::current_exe().ok()?;
+                let bundled = executable.parent()?.join(r"quick-share\python.exe");
+                bundled.is_file().then_some(bundled)
+            })
+            .or_else(|| {
                 std::env::var_os("LOCALAPPDATA")
                     .map(|base| PathBuf::from(base).join(r"LanDrop\quick-share\Scripts\python.exe"))
             })

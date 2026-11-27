@@ -35,8 +35,9 @@ Select one or more files and tap **Share with Quick Share**, then choose **Quick
 
 LanDrop for Windows and the WinLook pill can exchange files with Android's
 built-in Quick Share menu. The prototype uses a separate Python environment
-with MultiDrop's Quick Share backend. Set it up from PowerShell with Python
-3.11 or newer and Git installed.
+with MultiDrop's Quick Share backend. A Windows installer with a bundled
+runtime works without a separate Python installation. For builds without
+the runtime, set it up from PowerShell with Python 3.11 or newer and Git installed.
 
 ```powershell
 $quickShareEnv = Join-Path $env:LOCALAPPDATA 'LanDrop\quick-share'

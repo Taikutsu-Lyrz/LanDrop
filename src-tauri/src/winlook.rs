@@ -54,6 +54,14 @@ enum Request {
         enabled: bool,
         stop_background: bool,
     },
+    Settings,
+    UpdateSettings {
+        device_name: Option<String>,
+        /// An empty folder means LanDrop asks for a folder on every transfer.
+        save_folder: Option<String>,
+        require_pair_code: Option<bool>,
+    },
+    AllowFirewall,
     Show,
 }
 
@@ -172,7 +180,7 @@ async fn reply(
         Ok(Request::SetReceiving {
             enabled: false,
             stop_background: true,
-        }) => match operations.try_write() {
+        }) => match timeout(Duration::from_secs(5), operations.write()).await {
             Ok(guard) => {
                 let result = stop_receiving(state, app, background, quick_share).await;
                 if result.is_ok() {
@@ -450,9 +458,62 @@ async fn process(
                 .ok_or("Transfer is no longer available")?;
             Ok(json!({ "status": transfer.status, "detail": transfer.current_file }))
         }
+        Request::Settings => Ok(settings_reply(&state.bootstrap().await.settings)),
+        Request::UpdateSettings {
+            device_name,
+            save_folder,
+            require_pair_code,
+        } => {
+            if let Some(name) = device_name {
+                state.set_device_name(name).await?;
+            }
+            if let Some(folder) = save_folder {
+                let folder = folder.trim().to_string();
+                if !folder.is_empty() && !std::path::Path::new(&folder).is_absolute() {
+                    return Err("Choose a full folder path".into());
+                }
+                if !folder.is_empty() {
+                    tokio::fs::create_dir_all(&folder)
+                        .await
+                        .map_err(|error| format!("Could not use that folder: {error}"))?;
+                }
+                state
+                    .set_default_receive_folder((!folder.is_empty()).then_some(folder))
+                    .await;
+            }
+            if let Some(enabled) = require_pair_code {
+                state.set_require_pair_code(enabled).await;
+            }
+            let mut settings = state.bootstrap().await.settings;
+            if !settings.onboarding_complete {
+                settings = state.complete_onboarding().await?;
+            }
+            events::emit_settings_updated(app, &settings)?;
+            Ok(settings_reply(&settings))
+        }
+        Request::AllowFirewall => {
+            let settings = state.bootstrap().await.settings;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::windows_integration::ensure_firewall_rules(&settings)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(json!({ "allowed": result.success, "message": result.message }))
+        }
         Request::Show => {
             crate::show_main_window(app).map_err(|error| error.to_string())?;
             Ok(json!({ "shown": true }))
         }
     }
+}
+
+fn settings_reply(settings: &crate::config::settings::AppSettings) -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "deviceName": settings.device_name,
+        "receiving": settings.receive_enabled,
+        "saveFolder": settings.default_receive_folder,
+        "requirePairCode": settings.require_pair_code,
+        "pairCode": settings.pair_code,
+    })
 }
