@@ -50,24 +50,27 @@ QUICK_SHARE_CLASSIC_UUID = uuid.UUID("a82efa21-ae5c-3dde-9bbc-f16da7b16c5a")
 QUICK_SHARE_SERVICE_HASH = bytes.fromhex("fc9f5e")
 
 
-def start_bluetooth_wake(endpoint_id):
+def publish_service_data(service, payload):
     from winrt.windows.devices.bluetooth.advertisement import (
         BluetoothLEAdvertisementDataSection, BluetoothLEAdvertisementPublisher,
     )
     from winrt.windows.storage.streams import DataWriter
 
-    # Quick Share Fast Initiation sender beacon. The salt lets phones distinguish
-    # share sessions. It carries no filenames or identifying information.
-    payload = b"\x2c\xfe" + bytes.fromhex("fc128e0042000000000000000000")
-    payload += secrets.token_bytes(1) + hashlib.sha256(endpoint_id.encode("ascii")).digest()[:8]
     writer = DataWriter()
-    writer.write_bytes(payload)
+    writer.write_bytes(service.to_bytes(2, "little") + payload)
     publisher = BluetoothLEAdvertisementPublisher()
     publisher.advertisement.data_sections.append(
         BluetoothLEAdvertisementDataSection(0x16, writer.detach_buffer())
     )
     publisher.start()
     return publisher
+
+
+def start_bluetooth_wake(endpoint_id):
+    # The Fast Initiation salt lets phones distinguish share sessions.
+    payload = bytes.fromhex("fc128e0042000000000000000000")
+    payload += secrets.token_bytes(1) + hashlib.sha256(endpoint_id.encode("ascii")).digest()[:8]
+    return publish_service_data(0xFE2C, payload)
 
 
 def bluetooth_endpoint(service_data):
@@ -101,9 +104,11 @@ def bluetooth_endpoint(service_data):
 
 
 BT_FILE_LIMIT = 64 * 1024
-PHONE_WIFI_OFFER_GRACE = 1.0
-INCOMING_WIFI_OFFER_GRACE = 2.25
-INCOMING_WIFI_SETUP_GRACE = 10
+INCOMING_BT_FALLBACK_LIMIT = 512 * 1024
+PHONE_WIFI_OFFER_GRACE = 0.5
+WIFI_DIRECT_PREFERENCE_TIMEOUT = 2.5
+WIFI_UPGRADE_TIMEOUT = 30
+ACTIVE_TRANSFER_STATES = ("scanning", "awaiting_accept", "transferring")
 BLE_ADVERTISEMENT_SLOT = "00000000-0000-3000-8000-000000000000"
 BLE_WRITE = "00000100-0004-1000-8000-001a11000101"
 BLE_INDICATE = "00000100-0004-1000-8000-001a11000102"
@@ -144,14 +149,17 @@ class BluetoothStream:
     async def open(self):
         await self.client.start_notify(self.rx, self.notify)
         # Let the stock receiver finish setting up indications before Weave begins.
-        await asyncio.sleep(0.4)
-        await self.client.write_gatt_char(self.tx, struct.pack(">BHHH", 0x80, 1, 1, 20), response=True)
+        await asyncio.sleep(0.2)
+        requested = max(20, min(244, self.client.mtu_size - 3))
+        await self.client.write_gatt_char(self.tx, struct.pack(">BHHH", 0x80, 1, 1, requested), response=True)
         async with asyncio.timeout(7):
             while True:
                 frame = await self.packets.get()
                 if len(frame) >= 5 and frame[0] & 0x8F == 0x81:
-                    if frame[1:3] != b"\0\x01" or int.from_bytes(frame[3:5], "big") < 20:
+                    negotiated = int.from_bytes(frame[3:5], "big")
+                    if frame[1:3] != b"\0\x01" or not 20 <= negotiated <= requested:
                         raise ConnectionError("Unsupported Quick Share Bluetooth socket")
+                    self.packet_size = negotiated
                     break
         await self.send_message(BLE_SOCKET_INTRO)
         self.task = asyncio.create_task(self.read_packets())
@@ -266,6 +274,21 @@ def bluetooth_header(data):
     return bytes(data[11:15])
 
 
+def classic_bluetooth_endpoint(name):
+    # Nearby Classic advertises its endpoint ID and EndpointInfo in the radio name.
+    if not name or not name.isascii() or not 22 <= len(name) <= 248:
+        return None
+    try:
+        encoded = name.encode("ascii")
+        data = base64.b64decode(encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+        if (len(data) < 16 or data[0] != 0x23 or data[5:8] != QUICK_SHARE_SERVICE_HASH
+                or not data[1:5].isalnum() or 16 + data[15] > len(data)):
+            return None
+        return data[1:5].decode("ascii"), frames.EndpointInfo.parse(data[16:16 + data[15]])
+    except (binascii.Error, ValueError, UnicodeError):
+        return None
+
+
 async def resolve_bluetooth_header(device):
     from bleak import BleakClient
 
@@ -279,6 +302,9 @@ async def resolve_bluetooth_header(device):
             if classic is not None:
                 try:
                     if await classic_quick_share_service(classic) is not None:
+                        endpoint = classic_bluetooth_endpoint(classic.name)
+                        if endpoint:
+                            return endpoint
                         major = classic.class_of_device.major_class
                         kind = (frames.DEVICE_PHONE if major == BluetoothMajorClass.PHONE else
                                 frames.DEVICE_LAPTOP if major == BluetoothMajorClass.COMPUTER else frames.DEVICE_UNKNOWN)
@@ -286,7 +312,7 @@ async def resolve_bluetooth_header(device):
                         return alias, frames.EndpointInfo(readable(classic.name), kind)
                 finally:
                     classic.close()
-    except (ImportError, OSError, ValueError) as error:
+    except (TimeoutError, ImportError, OSError, ValueError) as error:
         log.debug("Quick Share Bluetooth Classic discovery unavailable: %s", error)
 
     async with asyncio.timeout(5):
@@ -335,6 +361,7 @@ class BluetoothReceiver:
         self.provider = None
         self.stream = None
         self.session = None
+        self.advertisement_lost_at = None
         self.loop = asyncio.get_running_loop()
 
     async def start(self):
@@ -377,16 +404,36 @@ class BluetoothReceiver:
         params = GattServiceProviderAdvertisingParameters()
         params.is_connectable = True
         params.is_discoverable = True
-        # Advertise the 15-byte header and return the full endpoint in GATT slot 0.
+        # Keep discovery and the socket on the same connectable GATT advertiser.
+        # Windows' separate raw advertisement publisher can use another BLE address.
         params.service_data = winrt_buffer(bluetooth_advertisement_header(advert))
         self.provider.start_advertising(params)
         try:
             async with asyncio.timeout(4):
-                while self.provider.advertisement_status != Status.STARTED:
+                # Some Windows adapters briefly report Aborted with no error
+                # while scheduling the advertisement, then report Started.
+                while not self.advertising():
                     await asyncio.sleep(.1)
         except TimeoutError as error:
             raise OSError(f"Windows could not publish the Quick Share Bluetooth advertisement ({self.provider.advertisement_status})") from error
         log.debug("Quick Share Bluetooth receive advertisement started")
+
+    def advertising(self):
+        from winrt.windows.devices.bluetooth.genericattributeprofile import (
+            GattServiceProviderAdvertisementStatus as Status,
+        )
+        return self.provider is not None and self.provider.advertisement_status in (
+            Status.STARTED, Status.STARTED_WITHOUT_ALL_ADVERTISEMENT_DATA,
+        )
+
+    def needs_advertisement_restart(self):
+        if self.advertising() or self.session is not None:
+            self.advertisement_lost_at = None
+            return False
+        now = time.monotonic()
+        if self.advertisement_lost_at is None:
+            self.advertisement_lost_at = now
+        return now - self.advertisement_lost_at >= 4
 
     def on_write(self, _sender, args):
         deferral = args.get_deferral()
@@ -414,13 +461,19 @@ class BluetoothReceiver:
             elif (self.receiver.bluetooth_receiver is self and not self.receiver.session and not self.session
                   and len(packet) >= 7 and packet[0] & 0x8F == 0x80):
                 minimum, maximum, requested_size = struct.unpack(">HHH", packet[1:7])
-                client = next((client for client in self.rx.subscribed_clients
-                               if client.session.device_id.id == peer_id), None)
+                client = None
+                for _ in range(6):
+                    client = next((item for item in self.rx.subscribed_clients
+                                   if item.session.device_id.id == peer_id), None)
+                    if client is not None:
+                        break
+                    await asyncio.sleep(.04)
                 if client and minimum <= 1 <= maximum and min(requested_size, client.max_notification_size) >= 20:
-                    self.stream = IncomingBluetoothStream(
-                        self.rx, client, min(requested_size, client.max_notification_size), self.receiver.endpoint,
-                    )
-                    self.session = asyncio.create_task(self.serve(self.stream))
+                    if self.session is None:
+                        self.stream = IncomingBluetoothStream(
+                            self.rx, client, min(requested_size, client.max_notification_size), self.receiver.endpoint,
+                        )
+                        self.session = asyncio.create_task(self.serve(self.stream))
             request.respond()
         except Exception as error:
             log.debug("Quick Share GATT write: %s", error)
@@ -480,6 +533,28 @@ async def write_upgrade_frame(writer, event, **fields):
     frame = upgrade_frame(event, **fields)
     writer.write(len(frame).to_bytes(4, "big") + frame)
     await writer.drain()
+
+
+def on_link_address(peer_address):
+    """Return the local IPv4 address for a peer on a directly attached subnet."""
+    if len(peer_address) != 4:
+        return None
+    peer = ipaddress.IPv4Address(peer_address)
+    if not peer.is_private or peer.is_loopback or peer.is_unspecified:
+        return None
+    try:
+        route = (ctypes.c_uint32 * 14)()  # MIB_IPFORWARDROW
+        get_best_route = ctypes.WinDLL("iphlpapi.dll").GetBestRoute
+        get_best_route.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(type(route)))
+        get_best_route.restype = ctypes.c_uint32
+        if get_best_route(int.from_bytes(peer_address, "little"), 0, ctypes.byref(route)) or route[5] != 3:
+            return None  # MIB_IPROUTE_TYPE_DIRECT
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((str(peer), 9))  # Select the route without sending a packet.
+            address = probe.getsockname()[0]
+        return address if address != str(peer) else None
+    except OSError:
+        return None
 
 
 class DirectGroup:
@@ -703,6 +778,10 @@ def peer_canceled(reason):
     )
 
 
+def mark_canceled(job, detail="Transfer canceled."):
+    job.update(status="canceled", detail=detail, currentFile=None, verificationCode=None)
+
+
 class TransferConnection(connection.QSConnection):
     def __init__(self, reader, writer):
         super().__init__(reader, writer)
@@ -724,9 +803,8 @@ class TransferConnection(connection.QSConnection):
 
     async def notify_canceled(self):
         # Send a sharing cancellation before stopping the underlying Nearby payload.
-        # The peer needs time to process it before the transport is closed.
         with contextlib.suppress(Exception):
-            async with asyncio.timeout(2):
+            async with asyncio.timeout(1.25):
                 await self.send_sharing(frames.cancel())
                 packet = ow.PayloadTransferFrame
                 for payload_id, offset in list(self.payload_offsets.items()):
@@ -739,16 +817,14 @@ class TransferConnection(connection.QSConnection):
                     frame = ow.OfflineFrame(version=ow.OfflineFrame.V1, v1=ow.V1Frame(
                         type=ow.V1Frame.PAYLOAD_TRANSFER, payload_transfer=control))
                     await self.write_raw(frame.SerializeToString())
-            if self._tasks:
-                await asyncio.wait(self._tasks[:1], timeout=5)
 
     async def close(self, send_disconnect=True):
         try:
-            if (not self._closed and self.cancel_requested and self.channel is not None
-                    and not getattr(self, "switching", False)):
+            if not self._closed and self.cancel_requested and self.channel is not None:
                 await self.notify_canceled()
         finally:
-            await super().close(send_disconnect)
+            # A blocked transport has already had its chance to report cancellation.
+            await super().close(send_disconnect and not self.cancel_requested)
 
 
 class OutgoingConnection(TransferConnection):
@@ -823,6 +899,8 @@ class BluetoothConnection(OutgoingConnection):
         self.bluetooth = stream
         self.group = None
         self.upgraded = False
+        self.wifi_transport = None
+        self.peer_lan_address = b""
         self.wifi_link_encryption_only = False
         self.upgrade_offers = asyncio.Queue(maxsize=8)
         self.last_prior_write = asyncio.Event()
@@ -831,8 +909,7 @@ class BluetoothConnection(OutgoingConnection):
         self.switching = False
         self.incoming_total = 0
         self.incoming_upgrade = None
-        self.incoming_payload_started = False
-        self.incoming_path_offered = asyncio.Event()
+        self.incoming_wifi_ready = None
         self.incoming_upgrade_error = None
 
     async def read_offline_plain(self, expected_type):
@@ -840,6 +917,7 @@ class BluetoothConnection(OutgoingConnection):
         if expected_type == ow.V1Frame.CONNECTION_REQUEST:
             self.remote_endpoint = frame.connection_request.endpoint_id
             self.remote_mediums = tuple(frame.connection_request.mediums)
+            self.peer_lan_address = frame.connection_request.medium_metadata.ip_address
             log.debug("Quick Share peer supports media %s", self.remote_mediums)
         return frame
 
@@ -920,98 +998,102 @@ class BluetoothConnection(OutgoingConnection):
             if self.on_event is not None:
                 self.on_event("connecting_wifi", {})
             try:
-                await self.upgrade()
+                async with asyncio.timeout(WIFI_UPGRADE_TIMEOUT):
+                    await self.upgrade()
             except (TimeoutError, OSError, ValueError, ImportError) as error:
                 log.debug("Quick Share Wi-Fi upgrade unavailable: %s", error)
                 if isinstance(error, ConnectionError) and str(error):
                     raise TransferError(str(error)) from error
             if not self.upgraded:
                 raise TransferError("Couldn’t connect to the phone’s direct Wi-Fi network.")
+            if self.on_event is not None:
+                self.on_event("wifi_connected", {"transport": self.wifi_transport})
         return answer
 
     async def send_sharing(self, frame):
+        await super().send_sharing(frame)
         if (self.incoming_total > BT_FILE_LIMIT and self.incoming_upgrade is None
                 and frame == frames.response(outbound.RespStatus.ACCEPT)):
+            # A phone may wait for consent before offering a direct network.
             self.incoming_upgrade = asyncio.create_task(self.prepare_receive())
-            # If the phone is ready to switch now, keep the file on Wi-Fi from
-            # its first byte. Some senders wait for Accept before offering a
-            # path, so give them the response promptly if no offer arrives.
-            offer = asyncio.create_task(self.incoming_path_offered.wait())
-            try:
-                await asyncio.wait((offer, self.incoming_upgrade), timeout=INCOMING_WIFI_OFFER_GRACE,
-                                   return_when=asyncio.FIRST_COMPLETED)
-                if self.incoming_path_offered.is_set():
-                    await asyncio.wait((self.incoming_upgrade,), timeout=INCOMING_WIFI_SETUP_GRACE)
-                if self.switching:
-                    await self.incoming_upgrade
-                    if self.switching:
-                        raise TransferError(self.incoming_upgrade_error or "The incoming Wi-Fi handoff was interrupted.")
-            finally:
-                offer.cancel()
-        await super().send_sharing(frame)
 
     async def next_event(self, timeout=None):
-        try:
-            event = await super().next_event(timeout)
-        except connection.ProtocolError as error:
-            if not self.upgraded and self.incoming_upgrade_error and str(error) == "peer went silent":
-                raise TransferError(self.incoming_upgrade_error + " Bluetooth stopped sending file data.") from error
-            raise
-        if self.incoming_upgrade is not None and event.kind == "file":
-            self.incoming_payload_started = True
+        if self.incoming_upgrade_error is not None:
+            raise TransferError(self.incoming_upgrade_error)
+        # Android can start the file over Bluetooth while it negotiates Wi-Fi.
+        # Keep draining those chunks so the reader can reach the handoff frames
+        # on the same socket.
+        event = await super().next_event(timeout)
+        if self.incoming_upgrade_error is not None:
+            raise TransferError(self.incoming_upgrade_error)
         return event
 
     async def prepare_receive(self):
-        supported = [medium for medium in (MEDIUM.WIFI_HOTSPOT, MEDIUM.WIFI_DIRECT) if medium in self.remote_mediums]
+        supported = [medium for medium in (MEDIUM.WIFI_DIRECT, MEDIUM.WIFI_HOTSPOT) if medium in self.remote_mediums]
         error_message = "Couldn’t establish direct Wi-Fi for this incoming Quick Share transfer."
         try:
-            async with asyncio.timeout(45):
+            async with asyncio.timeout(WIFI_UPGRADE_TIMEOUT):
                 await self.upgrade(tuple(supported), try_both_host_media=True)
         except (TimeoutError, OSError, ValueError, ImportError, TransferError) as error:
             log.debug("Quick Share receive Wi-Fi upgrade unavailable: %s", error)
             if isinstance(error, ConnectionError) and str(error):
                 error_message = str(error)
-        if not self.upgraded:
+        if self.upgraded:
+            if self.incoming_wifi_ready is not None:
+                self.incoming_wifi_ready(self.wifi_transport)
+        elif self.switching or self.incoming_total > INCOMING_BT_FALLBACK_LIMIT:
             self.incoming_upgrade_error = error_message
-            if not self.incoming_payload_started or self.switching:
-                await self._put(connection.Event("error", reason=error_message))
+            # A full queue already guarantees the receiver will wake to read
+            # the error above. Waiting for queue space here can deadlock close().
+            with contextlib.suppress(asyncio.QueueFull):
+                self._events.put_nowait(connection.Event("error", reason=error_message))
+        elif self.incoming_wifi_ready is not None:
+            self.incoming_wifi_ready("bluetooth")
 
-    async def request_phone_group(self, supported):
-        role = ow.MediumRole(support_wifi_direct_group_client=True, support_wifi_hotspot_client=True)
+    async def request_phone_group(self, medium, timeout):
+        role = ow.MediumRole(support_wifi_direct_group_client=medium == MEDIUM.WIFI_DIRECT,
+                             support_wifi_hotspot_client=medium == MEDIUM.WIFI_HOTSPOT)
         metadata = ow.MediumMetadata(medium_role=role, supports_5_ghz=True)
-        path = MEDIUM(medium=supported[0], upgrade_path_request=MEDIUM.UpgradePathRequest(
-            mediums=supported, medium_meta_data=metadata,
+        path = MEDIUM(medium=medium, upgrade_path_request=MEDIUM.UpgradePathRequest(
+            mediums=[medium], medium_meta_data=metadata,
         ))
-        log.debug("Quick Share asking the phone to host the Wi-Fi group")
+        log.debug("Quick Share asking the phone to host %s", MEDIUM.Medium.Name(medium))
         await self.write_raw(upgrade_frame(BWU.UPGRADE_PATH_REQUEST, upgrade_path_info=path))
-        return await self.wait_for_upgrade_offer(7, stop_on_failure=True)
+        return await self.wait_for_upgrade_offer(timeout, preferred=medium, failure_medium=medium)
 
-    async def wait_for_upgrade_offer(self, timeout, *, stop_on_failure=False):
+    async def wait_for_upgrade_offer(self, timeout, *, preferred=None, failure_medium=None):
+        fallback = None
         try:
             async with asyncio.timeout(timeout):
                 while True:
                     offer = await self.upgrade_offers.get()
+                    medium = offer.upgrade_path_info.medium
                     if offer.event_type in (BWU.UPGRADE_PATH_AVAILABLE, BWU.UPGRADE_PATH_REQUEST):
-                        return offer
-                    if stop_on_failure and offer.event_type == BWU.UPGRADE_FAILURE:
-                        return None
+                        if preferred is None or medium == preferred or (
+                                offer.event_type == BWU.UPGRADE_PATH_REQUEST
+                                and preferred in offer.upgrade_path_info.upgrade_path_request.mediums):
+                            if fallback is not None:
+                                self.upgrade_offers.put_nowait(fallback)
+                            return offer
+                        if fallback is None:
+                            fallback = offer
+                    if (offer.event_type == BWU.UPGRADE_FAILURE and failure_medium is not None
+                            and medium in (0, failure_medium)):
+                        break
         except TimeoutError:
-            return None
+            pass
+        return fallback
 
     async def apply_upgrade_offer(self, offer, direct_media):
         if offer is None:
             return
         path = offer.upgrade_path_info
         if offer.event_type == BWU.UPGRADE_PATH_AVAILABLE:
-            if self.incoming_total and path.medium in (MEDIUM.WIFI_LAN, MEDIUM.WIFI_HOTSPOT, MEDIUM.WIFI_DIRECT):
-                self.incoming_path_offered.set()
             await self.connect_upgrade_path(path)
         elif self.remote_endpoint:
             for medium in direct_media:
                 if medium not in path.upgrade_path_request.mediums:
                     continue
-                if self.incoming_total:
-                    self.incoming_path_offered.set()
                 try:
                     await self.host_upgrade(medium)
                 except (TimeoutError, OSError, ValueError, ImportError):
@@ -1020,34 +1102,50 @@ class BluetoothConnection(OutgoingConnection):
                 if self.upgraded:
                     return
 
-    async def upgrade(self, direct_media=(MEDIUM.WIFI_HOTSPOT, MEDIUM.WIFI_DIRECT), *, try_both_host_media=False):
-        offer = await self.wait_for_upgrade_offer(.15 if try_both_host_media else PHONE_WIFI_OFFER_GRACE)
-        requested = offer is None
-        if offer is None and direct_media:
-            offer = await self.request_phone_group(direct_media)
+    async def upgrade(self, direct_media=(MEDIUM.WIFI_DIRECT, MEDIUM.WIFI_HOTSPOT), *, try_both_host_media=False):
+        preferred = MEDIUM.WIFI_DIRECT if MEDIUM.WIFI_DIRECT in direct_media else None
+        offer = await self.wait_for_upgrade_offer(
+            .15 if try_both_host_media else PHONE_WIFI_OFFER_GRACE, preferred=preferred,
+        )
         first_error = None
-        try:
-            await self.apply_upgrade_offer(offer, direct_media)
-        except (TimeoutError, OSError, ValueError) as error:
-            if self.switching:
-                raise
-            first_error = error
-            log.debug("Quick Share first Wi-Fi offer failed: %s", error)
-        if self.upgraded or self.switching:
-            return
-        if offer is not None:
-            first_medium = offer.upgrade_path_info.medium
-            alternatives = tuple(medium for medium in direct_media if medium != first_medium)
-            if alternatives and (not requested or alternatives != direct_media):
+        if offer is None and try_both_host_media and self.peer_lan_address and self.remote_endpoint:
+            address = on_link_address(self.peer_lan_address)
+            if address and MEDIUM.WIFI_LAN in self.remote_mediums:
                 try:
-                    offer = await self.request_phone_group(alternatives)
-                    await self.apply_upgrade_offer(offer, alternatives)
+                    await self.host_wifi_path(
+                        address, MEDIUM.WIFI_LAN, 3, expected_peer=str(ipaddress.IPv4Address(self.peer_lan_address)),
+                    )
+                    return
                 except (TimeoutError, OSError, ValueError) as error:
                     if self.switching:
                         raise
-                    first_error = first_error or error
-        if self.upgraded or self.switching:
-            return
+                    first_error = error
+                    offer = await self.wait_for_upgrade_offer(.15, preferred=preferred)
+        remaining = list(direct_media)
+        for attempt in range(2):
+            while offer is None and remaining:
+                medium = remaining.pop(0)
+                # Give Direct its own request. The peer can otherwise choose its own
+                # medium order, regardless of the order in our request.
+                timeout = (WIFI_DIRECT_PREFERENCE_TIMEOUT
+                           if medium == MEDIUM.WIFI_DIRECT and MEDIUM.WIFI_HOTSPOT in remaining else 7)
+                offer = await self.request_phone_group(medium, timeout)
+            if offer is None:
+                break
+            try:
+                await self.apply_upgrade_offer(offer, direct_media)
+            except (TimeoutError, OSError, ValueError) as error:
+                if self.switching:
+                    raise
+                first_error = first_error or error
+                log.debug("Quick Share Wi-Fi offer failed: %s", error)
+            if self.upgraded or self.switching:
+                return
+            if attempt == 0:
+                failed_medium = offer.upgrade_path_info.medium
+                remaining = [medium for medium in remaining if medium != failed_medium]
+                # Some phones automatically propose their next path after a failure.
+                offer = await self.wait_for_upgrade_offer(.55)
         if self.remote_endpoint:
             for medium in direct_media if try_both_host_media else direct_media[:1]:
                 try:
@@ -1063,23 +1161,31 @@ class BluetoothConnection(OutgoingConnection):
 
     async def connect_upgrade_path(self, path):
         if path.medium == MEDIUM.WIFI_LAN:
-            address = ipaddress.IPv4Address(path.wifi_lan_socket.ip_address)
-            port = path.wifi_lan_socket.wifi_port
-            if address.is_private and not address.is_loopback and 0 < port < 65536:
-                async with asyncio.timeout(6):
+            writer = None
+            try:
+                address = ipaddress.IPv4Address(path.wifi_lan_socket.ip_address)
+                port = path.wifi_lan_socket.wifi_port
+                if not address.is_private or address.is_loopback or not 0 < port < 65536:
+                    raise ValueError("Invalid Quick Share LAN socket")
+                async with asyncio.timeout(3):
                     reader, writer = await asyncio.open_connection(str(address), port)
-                try:
-                    await self.join_upgrade(reader, writer, path.supports_client_introduction_ack)
-                finally:
-                    if not self.upgraded:
-                        writer.close()
+                self.wifi_transport = "network"
+                await self.join_upgrade(reader, writer, path.supports_client_introduction_ack)
+            except (OSError, ValueError):
+                if not self.switching:
+                    await self.write_raw(upgrade_frame(BWU.UPGRADE_FAILURE, upgrade_path_info=MEDIUM(medium=path.medium)))
+                raise
+            finally:
+                if writer is not None and not self.upgraded:
+                    writer.close()
         elif path.medium in (MEDIUM.WIFI_DIRECT, MEDIUM.WIFI_HOTSPOT):
             credentials = (path.wifi_direct_credentials if path.medium == MEDIUM.WIFI_DIRECT
                            else path.wifi_hotspot_credentials)
-            address = ipaddress.IPv4Address(credentials.gateway)
-            if not address.is_private or address.is_loopback or not 0 < credentials.port < 65536:
-                raise ValueError("Invalid Quick Share Wi-Fi gateway")
             try:
+                address = ipaddress.IPv4Address(credentials.gateway)
+                if (not credentials.ssid or not credentials.password or not address.is_private
+                        or address.is_loopback or not 0 < credentials.port < 65536):
+                    raise ValueError("The phone did not offer compatible Quick Share Wi-Fi credentials")
                 self.group = TemporaryWifi(credentials)
                 await self.group.start()
                 async with asyncio.timeout(10):
@@ -1093,6 +1199,7 @@ class BluetoothConnection(OutgoingConnection):
                 try:
                     # Stock Quick Share can move encryption to the isolated WPA2 link.
                     # Only agree after connecting through this session's temporary WLAN profile.
+                    self.wifi_transport = "directWifi" if path.medium == MEDIUM.WIFI_DIRECT else "wifiHotspot"
                     await self.join_upgrade(reader, writer, path.supports_client_introduction_ack,
                                             path.supports_disabling_encryption)
                 finally:
@@ -1110,16 +1217,24 @@ class BluetoothConnection(OutgoingConnection):
             await self.write_raw(upgrade_frame(BWU.UPGRADE_FAILURE, upgrade_path_info=MEDIUM(medium=path.medium)))
 
     async def host_upgrade(self, medium, *, peer_timeout=25):
-        self.group = DirectGroup()
+        group = DirectGroup()
+        await group.start()
+        self.group = group
         try:
-            await self.group.start()
-        except BaseException:
-            self.group = None
-            raise
+            await self.host_wifi_path(group.address, medium, peer_timeout, group=group)
+        finally:
+            if not self.upgraded:
+                group.stop()
+                self.group = None
+
+    async def host_wifi_path(self, address, medium, peer_timeout, *, expected_peer=None, group=None):
         accepted = asyncio.get_running_loop().create_future()
+        deferred_offers = []
 
         async def accept(reader, writer):
             try:
+                if expected_peer is not None and writer.get_extra_info("peername", ("",))[0] != expected_peer:
+                    return
                 async with asyncio.timeout(4):
                     intro = await read_upgrade_frame(reader)
                     if (intro.event_type == BWU.CLIENT_INTRODUCTION
@@ -1129,52 +1244,68 @@ class BluetoothConnection(OutgoingConnection):
                         return
             except Exception:
                 pass
-            writer.close()
+            finally:
+                if not accepted.done() or accepted.cancelled() or accepted.result()[1] is not writer:
+                    writer.close()
 
+        server = await asyncio.start_server(accept, address, 0)
+        port = server.sockets[0].getsockname()[1]
         try:
-            server = await asyncio.start_server(accept, self.group.address, 0)
-            details = dict(ssid=self.group.settings.ssid, password=self.group.settings.passphrase.password,
-                           gateway=self.group.address, port=server.sockets[0].getsockname()[1], frequency=-1)
             path = MEDIUM(medium=medium, supports_client_introduction_ack=True)
-            if medium == MEDIUM.WIFI_DIRECT:
-                path.wifi_direct_credentials.CopyFrom(MEDIUM.WifiDirectCredentials(**details))
+            if medium == MEDIUM.WIFI_LAN:
+                path.wifi_lan_socket.CopyFrom(MEDIUM.WifiLanSocket(ip_address=socket.inet_aton(address), wifi_port=port))
             else:
-                path.wifi_hotspot_credentials.CopyFrom(MEDIUM.WifiHotspotCredentials(**details))
+                details = dict(ssid=group.settings.ssid, password=group.settings.passphrase.password,
+                               gateway=address, port=port, frequency=-1)
+                if medium == MEDIUM.WIFI_DIRECT:
+                    path.wifi_direct_credentials.CopyFrom(MEDIUM.WifiDirectCredentials(**details))
+                else:
+                    path.wifi_hotspot_credentials.CopyFrom(MEDIUM.WifiHotspotCredentials(**details))
 
             async def wait_for_failure():
                 while True:
                     reply = await self.upgrade_offers.get()
                     if reply.event_type == BWU.UPGRADE_FAILURE and reply.upgrade_path_info.medium in (0, medium):
                         return
+                    if reply.event_type in (BWU.UPGRADE_PATH_AVAILABLE, BWU.UPGRADE_PATH_REQUEST):
+                        deferred_offers.append(reply)
+                        return
 
             failed = asyncio.create_task(wait_for_failure())
             try:
                 async with asyncio.timeout(peer_timeout):
-                    log.debug("Quick Share offering temporary Wi-Fi group with medium %s", medium)
+                    log.debug("Quick Share offering Wi-Fi path with medium %s", medium)
                     await self.write_raw(upgrade_frame(BWU.UPGRADE_PATH_AVAILABLE, upgrade_path_info=path))
                     await asyncio.wait((accepted, failed), return_when=asyncio.FIRST_COMPLETED)
                     if not accepted.done():
-                        raise ConnectionError("The phone declined the Quick Share Wi-Fi group")
+                        raise ConnectionError("The phone chose a different Quick Share Wi-Fi path")
                     reader, writer = accepted.result()
             except TimeoutError:
                 await self.write_raw(upgrade_frame(BWU.UPGRADE_FAILURE, upgrade_path_info=MEDIUM(medium=medium)))
                 raise
             finally:
+                # Close the listening socket without waiting for its promoted
+                # data connection; Server.wait_closed() waits for that too.
+                server.close()
                 if not accepted.done():
                     accepted.cancel()
                 failed.cancel()
-                server.close()
-            try:
-                await write_upgrade_frame(writer, BWU.CLIENT_INTRODUCTION_ACK,
-                                          client_introduction_ack=BWU.ClientIntroductionAck())
-                await self.switch_to_wifi(reader, writer)
-            finally:
-                if not self.upgraded:
-                    writer.close()
+                await asyncio.gather(failed, return_exceptions=True)
+                for reply in deferred_offers:
+                    if not self.upgrade_offers.full():
+                        self.upgrade_offers.put_nowait(reply)
+            await write_upgrade_frame(writer, BWU.CLIENT_INTRODUCTION_ACK,
+                                      client_introduction_ack=BWU.ClientIntroductionAck())
+            self.wifi_transport = {
+                MEDIUM.WIFI_LAN: "network", MEDIUM.WIFI_DIRECT: "directWifi", MEDIUM.WIFI_HOTSPOT: "wifiHotspot",
+            }[medium]
+            await self.switch_to_wifi(reader, writer)
         finally:
-            if not self.upgraded:
-                self.group.stop()
-                self.group = None
+            server.close()
+            if not accepted.done():
+                accepted.cancel()
+            elif not accepted.cancelled() and not self.upgraded:
+                accepted.result()[1].close()
 
     async def join_upgrade(self, reader, writer, await_ack, wifi_link_encryption_only=False):
         async with asyncio.timeout(6):
@@ -1190,8 +1321,14 @@ class BluetoothConnection(OutgoingConnection):
             await asyncio.shield(handoff)
         except asyncio.CancelledError:
             # Once the final control frames are on Bluetooth, the peer may have
-            # stopped reading that link. Let the bounded handoff establish Wi-Fi
-            # so cancellation can reach the peer there.
+            # stopped reading that link. Give an almost finished handoff a
+            # short chance to move the cancellation to the replacement socket.
+            try:
+                if self.last_prior_write.is_set():
+                    await asyncio.wait((handoff,), timeout=.65)
+            finally:
+                if not handoff.done():
+                    handoff.cancel()
             await asyncio.gather(handoff, return_exceptions=True)
             raise
 
@@ -1204,7 +1341,10 @@ class BluetoothConnection(OutgoingConnection):
             await self.safe_to_close.wait()
         # Nearby closes the old socket with a plaintext DISCONNECTION. It must
         # not consume an encrypted sequence number on the replacement socket.
-        disconnect = frames.disconnection()
+        disconnect = frames.offline(ow.V1Frame(
+            type=ow.V1Frame.DISCONNECTION,
+            disconnection=ow.DisconnectionFrame(request_safe_to_disconnect=False, ack_safe_to_disconnect=False),
+        )).SerializeToString()
         with contextlib.suppress(TimeoutError, OSError, connection.ProtocolError):
             async with asyncio.timeout(2):
                 self.bluetooth.write(len(disconnect).to_bytes(4, "big") + disconnect)
@@ -1441,7 +1581,8 @@ async def sender_identity(address):
             name = readable(request.endpoint_name)
     if name:
         return name, kind, True
-    host = await host_name(address) if not address.startswith("BluetoothLE") else None
+    # Keep the verification prompt off the DNS lookup path.
+    host = host_names.get(address)
     return host or fallback_name(kind), kind, False
 
 
@@ -1470,6 +1611,9 @@ class Receiver:
         self.folder = folder
         self.endpoint = frames.new_endpoint_id()
         self.listeners = {}
+        self.visibility = None
+        self.visibility_task = None
+        self.visibility_retry_at = 0
         self.session = None
         self.incoming_writer = None
         self.offer = None
@@ -1496,15 +1640,23 @@ class Receiver:
         if not addresses:
             self.peers = {}
             return
-        peers = await browse(2, addresses=addresses, exclude_endpoint=self.endpoint)
+        lookups = [
+            publisher.found(self.endpoint, max_age=20)
+            for address, (_, publisher) in self.listeners.items()
+            if address in addresses and hasattr(publisher, "found")
+        ]
+        lookups.append(browse(1.2, addresses=addresses, exclude_endpoint=self.endpoint))
         now = time.monotonic()
-        self.peers = {
-            f"quick-peer-{peer.endpoint_id}": (peer, now)
-            for peer in peers
-        }
-        await asyncio.gather(*(
-            host_name(peer.address) for peer in peers if not readable(peer.info.name)
-        ))
+        results = await asyncio.gather(*lookups, return_exceptions=True)
+        self.peers = {key: value for key, value in self.peers.items() if now - value[1] <= 8}
+        for result in results:
+            if isinstance(result, Exception):
+                log.debug("Quick Share LAN discovery failed: %s", result)
+                continue
+            for peer in result:
+                self.peers[f"quick-peer-{peer.endpoint_id}"] = peer, now
+        await asyncio.gather(*(host_name(peer.address) for peer, _ in self.peers.values()
+                               if not readable(peer.info.name)))
 
     @staticmethod
     def peer_name(peer):
@@ -1522,7 +1674,7 @@ class Receiver:
             self.bluetooth_scan = asyncio.create_task(self.scan_bluetooth())
         elif refresh:
             self.bluetooth_wake.set()
-        if (not self.scan or self.scan.done()) and (refresh or now - self.scan_started >= 3):
+        if (not self.scan or self.scan.done()) and (refresh or now - self.scan_started >= 1.8):
             self.scan_started = now
             self.scan = asyncio.create_task(self.refresh_devices(network_addresses(direct_addresses)))
         devices = []
@@ -1639,7 +1791,7 @@ class Receiver:
                                 log.debug("Quick Share Bluetooth wake advertisement unavailable")
                             try:
                                 with contextlib.suppress(TimeoutError):
-                                    await asyncio.wait_for(self.bluetooth_wake.wait(), 3)
+                                    await asyncio.wait_for(self.bluetooth_wake.wait(), 6)
                                 self.bluetooth_wake.clear()
                             finally:
                                 if publisher is not None:
@@ -1723,12 +1875,16 @@ class Receiver:
 
         def event(name, details):
             nonlocal sent
+            if job["status"] not in ACTIVE_TRANSFER_STATES:
+                return
             if name == "pin":
                 job["verificationCode"] = details["pin"]
             elif name == "waiting":
                 job["status"] = "awaiting_accept"
             elif name == "connecting_wifi":
                 job.update(status="transferring", detail="Connecting over direct Wi-Fi…")
+            elif name == "wifi_connected":
+                job.update(transport=details["transport"], detail=None)
             elif name in ("progress", "file_sent"):
                 if name == "file_sent":
                     sent += size_by_name[details["file"]]
@@ -1743,24 +1899,62 @@ class Receiver:
             total = sum(size_by_name.values())
             job["totalBytes"] = total
             if peer is not None:
-                await send_over_lan(peer, self.device_name, entries, event)
-            else:
+                job["transport"] = "network"
+                try:
+                    await send_over_lan(peer, self.device_name, entries, event)
+                except (TransferError, OSError, ValueError):
+                    if bluetooth is None or job["verificationCode"]:
+                        raise
+                else:
+                    bluetooth = None
+            if bluetooth is not None:
+                job["transport"] = "bluetooth"
                 scan = self.bluetooth_scan
                 if scan is not None:
                     scan.cancel()
                     await asyncio.gather(scan, return_exceptions=True)
                     self.bluetooth_scan = None
                 await send_bluetooth(bluetooth[1], endpoint, self.device_name, entries, total, event)
-        except (TransferError, OSError, ValueError) as error:
-            reason = str(error)
-            if job["status"] != "canceled":
+        except asyncio.CancelledError:
+            if job["status"] in ACTIVE_TRANSFER_STATES:
+                mark_canceled(job)
+            raise
+        except Exception as error:
+            if not isinstance(error, (TransferError, OSError, ValueError)):
+                log.exception("Quick Share send stopped unexpectedly")
+            reason = str(error) or "The Quick Share connection stopped."
+            if job["status"] in ACTIVE_TRANSFER_STATES:
                 if peer_canceled(reason):
-                    status = "canceled"
+                    mark_canceled(job, reason)
                 else:
                     status = "rejected" if reason == "rejected by receiver" else "failed"
-                job.update(status=status, detail=reason, currentFile=None)
+                    job.update(status=status, detail=reason, currentFile=None, verificationCode=None)
         else:
-            job.update(status="completed", progressPct=100, completedBytes=total, currentFile=None, detail=None)
+            if job["status"] in ACTIVE_TRANSFER_STATES:
+                job.update(status="completed", progressPct=100, completedBytes=total, currentFile=None,
+                           verificationCode=None, detail=None)
+
+    def request_visibility(self, visible, device_name, addresses):
+        request = (visible, device_name, tuple(addresses))
+        due = request != self.visibility or (visible and time.monotonic() >= self.visibility_retry_at)
+        self.visibility = request
+        if not visible:
+            if self.decision and not self.decision.done():
+                self.decision.set_result(False)
+            # Stop accepting sockets before acknowledging pause. Withdraw the
+            # mDNS records in the background so pause stays responsive.
+            for server, _ in self.listeners.values():
+                server.close()
+        if due and (self.visibility_task is None or self.visibility_task.done()):
+            self.visibility_task = asyncio.create_task(self.update_visibility())
+
+    async def update_visibility(self):
+        while True:
+            request = self.visibility
+            await self.set_visible(*request)
+            if request == self.visibility:
+                self.visibility_retry_at = time.monotonic() + 2
+                return
 
     async def set_visible(self, visible, device_name=None, direct_addresses=()):
         if not visible and self.decision and not self.decision.done():
@@ -1772,7 +1966,9 @@ class Receiver:
             self.bluetooth_advertising.cancel()
             await asyncio.gather(self.bluetooth_advertising, return_exceptions=True)
             self.bluetooth_advertising = None
-        if (not visible or renamed) and self.bluetooth_receiver is not None:
+        if self.bluetooth_receiver is not None and (
+            not visible or renamed or self.bluetooth_receiver.needs_advertisement_restart()
+        ):
             previous, self.bluetooth_receiver = self.bluetooth_receiver, None
             if previous.session is None:
                 previous.stop()
@@ -1781,28 +1977,33 @@ class Receiver:
             self.bluetooth_advertising = asyncio.create_task(self.start_bluetooth_receiver())
         addresses = network_addresses(direct_addresses) if visible else []
         for address in list(self.listeners):
-            if renamed or address not in addresses:
-                server, publisher = self.listeners.pop(address)
+            server, publisher = self.listeners[address]
+            if renamed or address not in addresses or not server.is_serving():
+                del self.listeners[address]
                 server.close()
                 with contextlib.suppress(OSError):
                     await publisher.stop()
         for address in addresses:
+            if self.visibility is not None and not self.visibility[0]:
+                break
             if address in self.listeners:
                 continue
             publisher = MdnsPublisher([address])
             server = None
             try:
                 server = await asyncio.start_server(self.receive, address, frames.DEFAULT_PORT)
+                self.listeners[address] = (server, publisher)
                 info = frames.EndpointInfo(self.device_name, frames.DEVICE_LAPTOP)
                 await publisher.start(self.endpoint, server.sockets[0].getsockname()[1], info)
+                if hasattr(publisher, "listen"):
+                    publisher.listen()
             except (OSError, ValueError, NonUniqueNameException) as error:
+                self.listeners.pop(address, None)
                 if server is not None:
                     server.close()
                 with contextlib.suppress(OSError):
                     await publisher.stop()
                 log.debug("Quick Share could not open an interface: %s", error)
-            else:
-                self.listeners[address] = (server, publisher)
 
     async def start_bluetooth_receiver(self):
         candidate = BluetoothReceiver(self)
@@ -1811,7 +2012,7 @@ class Receiver:
                 await candidate.start()
             self.bluetooth_receiver = candidate
         except (TimeoutError, OSError, ValueError, ImportError) as error:
-            self.bluetooth_receiver_retry = time.monotonic() + 30
+            self.bluetooth_receiver_retry = time.monotonic() + 5
             log.debug("Quick Share Bluetooth advertising unavailable: %s", error)
         finally:
             if self.bluetooth_receiver is not candidate:
@@ -1822,12 +2023,13 @@ class Receiver:
         is_bluetooth = isinstance(writer, IncomingBluetoothStream)
         if is_bluetooth:
             def is_visible():
-                return self.bluetooth_receiver is not None and self.bluetooth_receiver.stream is writer
+                return (self.visibility is None or self.visibility[0]) and (
+                    self.bluetooth_receiver is not None and self.bluetooth_receiver.stream is writer)
         else:
             local_address = writer.get_extra_info("sockname")[0]
 
             def is_visible():
-                return local_address in self.listeners
+                return (self.visibility is None or self.visibility[0]) and local_address in self.listeners
 
         if self.session is not None or not is_visible():
             writer.close()
@@ -1880,6 +2082,13 @@ class Receiver:
                     self.received[transfer_id] = self.active
                     if is_bluetooth and offer.total_size > BT_FILE_LIMIT:
                         writer.connection.incoming_total = offer.total_size
+
+                        def wifi_ready(medium):
+                            job = self.active
+                            if job is not None and job["transferId"] == transfer_id and job["status"] in ACTIVE_TRANSFER_STATES:
+                                job.update(detail=None, transport=medium)
+
+                        writer.connection.incoming_wifi_ready = wifi_ready
                         self.active["detail"] = "Connecting over direct Wi-Fi…"
                     self.active["transport"] = "bluetooth" if is_bluetooth else "network"
                 return {file.id for file in files} if accepted else set()
@@ -1894,18 +2103,20 @@ class Receiver:
                 pin = details["pin"]
             elif name == "failed":
                 log.debug("Quick Share receive failed: %s", details.get("error"))
-                if self.active is not None:
-                    self.active["detail"] = details.get("error", "Quick Share connection failed")
-                    if peer_canceled(self.active["detail"]):
-                        self.active["status"] = "canceled"
-            elif self.active is not None:
+                if self.active is not None and self.active["status"] in ACTIVE_TRANSFER_STATES:
+                    reason = details.get("error") or "Quick Share connection failed"
+                    if peer_canceled(reason):
+                        mark_canceled(self.active, reason)
+                    else:
+                        self.active.update(status="failed", detail=reason, currentFile=None)
+            elif self.active is not None and self.active["status"] in ACTIVE_TRANSFER_STATES:
                 if name in ("progress", "file_received"):
                     # The backend sends a size with progress and one final event per file.
                     # Recheck the actual file size for the small files sent as one payload.
                     if name == "file_received":
                         completed_bytes += Path(details["path"]).stat().st_size
                     if is_bluetooth and writer.connection.upgraded:
-                        self.active.update(detail=None, transport="directWifi")
+                        self.active.update(detail=None, transport=writer.connection.wifi_transport)
                     elif is_bluetooth and writer.connection.incoming_upgrade is not None:
                         self.active["detail"] = ("Receiving over Bluetooth…" if writer.connection.incoming_upgrade.done()
                                                  else "Receiving over Bluetooth · Connecting to Wi-Fi…")
@@ -1918,6 +2129,8 @@ class Receiver:
                     )
                 elif name == "session_done":
                     completed = True
+                    self.active.update(status="completed", completedBytes=self.active["totalBytes"], progressPct=100,
+                                       detail=None, receivedFolder=str(destination))
 
         destination = None
         try:
@@ -1929,12 +2142,10 @@ class Receiver:
             connection_requests.pop(writer.get_extra_info("peername", ("",))[0], None)
             if accepted and self.active is not None and self.active["status"] != "canceled":
                 self.outcome = {"id": transfer_id, "completed": completed}
-                if self.active is not None:
-                    self.active["status"] = "completed" if completed else "failed"
-                    if completed:
-                        self.active["completedBytes"] = self.active["totalBytes"]
-                        self.active["progressPct"] = 100
-                        self.active["detail"] = None
+                if completed and destination is not None:
+                    self.outcome["receivedFolder"] = str(destination)
+                elif self.active["status"] in ACTIVE_TRANSFER_STATES:
+                    self.active.update(status="failed", detail="The Quick Share connection stopped.", currentFile=None)
             self.offer = self.decision = self.active = self.session = None
             self.incoming_writer = None
             writer.close()
@@ -1942,40 +2153,62 @@ class Receiver:
                 with contextlib.suppress(OSError):
                     destination.rmdir()
 
+    def snapshot(self):
+        return {
+            "deviceName": self.device_name,
+            "discoverable": bool(self.visibility and self.visibility[0]) and bool(self.listeners or self.bluetooth_receiver),
+            "incomingOffer": self.offer,
+            "receiveFolder": str(self.folder),
+            "transfer": self.active if self.active and self.active["status"] in ACTIVE_TRANSFER_STATES else None,
+            "outcome": self.outcome,
+            "outgoing": next(reversed(self.jobs.values()), None),
+            "lastIncoming": next(reversed(self.received.values()), None),
+            "transfers": [*self.received.values(), *self.jobs.values()],
+        }
+
     async def command(self, request):
+        # The parent attaches the last paused snapshot only to a fresh worker's first request.
+        if saved := request.get("resumeHistory"):
+            for job in saved.get("transfers", ()):
+                history = self.received if job["direction"] == "incoming" else self.jobs
+                history[job["transferId"]] = job
+            self.outcome = saved.get("outcome")
         action = request["action"]
+        addresses = request.get("interfaceAddresses", request.get("directAddresses", ()))
         if action == "snapshot":
-            await self.set_visible(request["visible"], request.get("deviceName"), request.get("directAddresses", ()))
-            return {
-                "deviceName": self.device_name,
-                "discoverable": bool(self.listeners),
-                "incomingOffer": self.offer,
-                "receiveFolder": str(self.folder),
-                "transfer": self.active if self.active and self.active["status"] != "canceled" else None,
-                "outcome": self.outcome,
-                "outgoing": next(reversed(self.jobs.values()), None),
-                "lastIncoming": next(reversed(self.received.values()), None),
-                "transfers": [*self.received.values(), *self.jobs.values()],
-            }
+            self.request_visibility(request["visible"], request.get("deviceName"), addresses)
+            return self.snapshot()
+        if action == "idleSnapshot":
+            tasks = (self.session, self.sender, self.scan, self.bluetooth_scan, self.visibility_task,
+                     self.bluetooth_advertising)
+            if ((self.visibility and self.visibility[0]) or self.offer or self.active or self.listeners
+                    or self.bluetooth_receiver or any(task and not task.done() for task in tasks)):
+                return {}
+            return self.snapshot()
         if action == "devices":
             self.prune_bluetooth_peers()
-            return {"devices": self.devices(request.get("directAddresses", ()), request.get("refresh", False))}
+            return {"devices": self.devices(addresses, request.get("refresh", False))}
         if action == "send":
             return self.start_send(request)
         if action == "cancelTransfer":
             transfer_id = request["transferId"]
             incoming = transfer_id.startswith("quick-share-")
+            if incoming and self.offer and self.offer["transferId"] == transfer_id and not self.decision.done():
+                self.decision.set_result(False)
+                return {"canceled": True}
             job = (self.received if incoming else self.jobs).get(transfer_id)
             if job and job["status"] == "canceled":
                 return {"canceled": True}
             task = self.session if incoming else self.sender
-            if (job is None or job["status"] not in ("scanning", "awaiting_accept", "transferring")
+            if (job is None or job["status"] not in ACTIVE_TRANSFER_STATES
                     or task is None or task.done()
                     or (incoming and (job is not self.active or self.incoming_writer is None))):
-                return {"error": "This Quick Share transfer is no longer active"}
-            job.update(status="canceled", detail="Transfer canceled.", currentFile=None, verificationCode=None)
+                return {"canceled": False, "alreadyStopped": True}
+            mark_canceled(job)
             if incoming:
-                self.incoming_writer.connection.cancel_requested = True
+                session_connection = getattr(self.incoming_writer, "connection", None)
+                if session_connection is not None:
+                    session_connection.cancel_requested = True
             task.cancel()
             return {"canceled": True}
         if action == "forget":
@@ -2015,6 +2248,9 @@ async def main():
                 result = {"error": str(error)}
             print(json.dumps(result, ensure_ascii=True), flush=True)
     finally:
+        if receiver.visibility_task is not None:
+            receiver.visibility_task.cancel()
+            await asyncio.gather(receiver.visibility_task, return_exceptions=True)
         await receiver.set_visible(False)
         tasks = [task for task in (receiver.session, receiver.sender, receiver.scan, receiver.bluetooth_scan) if task]
         for task in tasks:

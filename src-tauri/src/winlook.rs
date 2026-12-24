@@ -45,6 +45,10 @@ enum Request {
     },
     ReceiveState,
     ActiveTransfers,
+    TransferHistory,
+    RetryTransfer {
+        transfer_id: String,
+    },
     RespondToIncoming {
         transfer_id: String,
         accept: bool,
@@ -269,6 +273,7 @@ async fn process(
             let mut receive_folder = Value::Null;
             let mut last_quick_share_send = Value::Null;
             let mut last_quick_share_receive = Value::Null;
+            let mut quick_share_history = Value::Null;
             if !incoming_offer.is_null() {
                 receive_folder = json!(state.receive_folder().await);
             }
@@ -279,6 +284,7 @@ async fn process(
                 if matches!(snapshot["lastIncoming"]["status"].as_str(), Some("completed" | "failed" | "canceled")) {
                     last_quick_share_receive = snapshot["lastIncoming"].take();
                 }
+                quick_share_history = snapshot["transfers"].take();
                 if let Some(items) = transfers.as_array_mut() {
                     if snapshot["transfer"].is_object() {
                         items.push(snapshot["transfer"].take());
@@ -303,7 +309,45 @@ async fn process(
                 "incomingOffer": incoming_offer, "receiveFolder": receive_folder,
                 "lastQuickShareSend": last_quick_share_send,
                 "lastQuickShareReceive": last_quick_share_receive,
+                "quickShareHistory": quick_share_history,
             }))
+        }
+        Request::TransferHistory => {
+            let mut history = Vec::new();
+            for transfer in state.transfers().await.into_iter().filter(|transfer| {
+                matches!(transfer.status, TransferStatus::Completed | TransferStatus::Failed |
+                    TransferStatus::Rejected | TransferStatus::Canceled)
+            }).take(60) {
+                let mut item = serde_json::to_value(&transfer).map_err(|error| error.to_string())?;
+                if matches!(transfer.direction, crate::types::TransferDirection::Incoming)
+                    && matches!(transfer.status, TransferStatus::Completed)
+                {
+                    if let Some(folder) = transfer.current_file.as_deref()
+                        .and_then(|detail| detail.strip_prefix("Transfer completed in "))
+                        .filter(|folder| std::path::Path::new(folder).is_absolute())
+                    {
+                        item["receivedFolder"] = json!(folder);
+                    }
+                }
+                if matches!(transfer.direction, crate::types::TransferDirection::Outgoing)
+                    && matches!(transfer.status, TransferStatus::Failed | TransferStatus::Rejected | TransferStatus::Canceled)
+                    && state.retry_context(&transfer.transfer_id).await.is_some()
+                {
+                    item["canRetry"] = json!(true);
+                }
+                history.push(item);
+            }
+            Ok(json!({ "history": history }))
+        }
+        Request::RetryTransfer { transfer_id } => {
+            if !state.transfer_by_id(&transfer_id).await.is_some_and(|item| {
+                matches!(item.direction, crate::types::TransferDirection::Outgoing)
+                    && matches!(item.status, TransferStatus::Failed | TransferStatus::Rejected | TransferStatus::Canceled)
+            }) {
+                return Err("This transfer is no longer eligible to retry".into());
+            }
+            let transfer = transfer::control::retry_transfer(state.clone(), app.clone(), transfer_id).await?;
+            Ok(json!({ "transferId": transfer.transfer_id }))
         }
         Request::RespondToIncoming {
             transfer_id,
@@ -344,10 +388,8 @@ async fn process(
         Request::ReceiveState => Ok(json!({ "receiving": state.receive_enabled().await })),
         Request::SetReceiving { enabled, .. } => {
             let settings = state.set_receive_enabled(enabled).await;
-            if !enabled {
-                if let Some(receiver) = quick_share.lock().await.as_mut() {
-                    receiver.snapshot(false, state).await;
-                }
+            if let Some(receiver) = quick_share.lock().await.as_mut() {
+                receiver.snapshot(state.receive_enabled().await, state).await;
             }
             events::emit_settings_updated(app, &settings)?;
             Ok(json!({ "receiving": enabled }))
@@ -371,12 +413,8 @@ async fn process(
                 .collect::<Vec<_>>();
             let mut receiver = quick_share.lock().await;
             if let Some(quick_share) = receiver.as_mut() {
-                let devices = quick_share.devices(state, refresh).await.unwrap_or_default();
-                peers.extend(devices.into_iter().filter(|device| {
-                    !local_peers
-                        .iter()
-                        .any(|peer| device["ip"].as_str() == Some(peer.ip.as_str()))
-                }));
+                // A single phone can advertise LanDrop, LocalSend and Quick Share on one IP.
+                peers.extend(quick_share.devices(state, refresh).await.unwrap_or_default());
             }
             Ok(json!({ "devices": peers, "quickShare": receiver.is_some() }))
         }

@@ -66,6 +66,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
+        .manage(notifications::UseWinLookPill(background))
         .setup(move |app| {
             let state = app.state::<AppState>().inner().clone();
             tauri::async_runtime::block_on(state.initialize_persistence())?;
@@ -80,8 +81,7 @@ pub fn run() {
                     .download_dir()
                     .ok()
                     .and_then(quick_share::QuickShare::configured);
-                let quick_share: quick_share::QuickShareState =
-                    tokio::sync::Mutex::new(receiver).into();
+                let quick_share = quick_share::QuickShare::managed(receiver, state.clone());
                 app.manage(quick_share.clone());
                 winlook::serve(bridge, state, app.handle().clone(), background, quick_share);
             }

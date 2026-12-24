@@ -956,11 +956,7 @@ async fn handle_incoming_offer(
         }
 
         state
-            .set_transfer_status(
-                &incoming_offer.transfer_id,
-                TransferStatus::Completed,
-                Some(format!("Transfer completed in {}", saved_into)),
-            )
+            .complete_incoming_transfer(&incoming_offer.transfer_id, &saved_into)
             .await;
         state.finish_transfer(&incoming_offer.transfer_id).await;
         emit_transfers(&state, &app).await?;

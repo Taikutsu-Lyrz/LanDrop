@@ -56,12 +56,13 @@ select the PC ending in **(LanDrop)**, and match the verification code on both
 screens before accepting. Files go into a per-transfer folder under
 **Downloads → LanDrop Quick Share**.
 
-The prototype announces itself over mDNS on the PC's default IPv4 interface
-and listens on TCP port 53318. Windows Firewall must permit the receiver on the
-private network. Discovery depends on the phone and Wi-Fi network. The
+The prototype announces itself over mDNS on active Wi-Fi, Ethernet, and Wi-Fi
+Direct interfaces and listens on TCP port 53318. Windows Firewall must permit
+the receiver on the active network. Discovery depends on the phone and Wi-Fi network. The
 prototype supports receiving and sending individual files over Wi-Fi.
 To send from Windows, open **Quick Share → Receive** on the phone and keep its
-screen unlocked. In LanDrop, choose files and select the phone in **Nearby
+screen unlocked. On Android 12 and earlier, turn on Location for Quick Share
+discovery. In LanDrop, choose files and select the phone in **Nearby
 devices** on the Send tab. In WinLook, drop files on the pill and choose the
 Quick Share device. If the phone is discoverable in LanDrop on the same
 network, its LanDrop name can label an anonymous Quick Share broadcast.
@@ -69,11 +70,14 @@ Otherwise anonymous phones appear as **Nearby phone**.
 
 With Bluetooth enabled, choose the device marked **Bluetooth** to connect
 when a LAN connection is unavailable. Windows can send or receive over Bluetooth
-and can negotiate a temporary direct Wi-Fi link with compatible Quick Share
-peers. If a direct Wi-Fi link cannot be negotiated, Bluetooth transfers are
-limited to 64 KB. Windows removes the temporary network connection when the
-transfer finishes. Availability depends on Bluetooth peripheral support, the
-Wi-Fi adapter, and the Android Quick Share version.
+and can negotiate a temporary Wi-Fi link with compatible Quick Share peers.
+For transfers that start over Bluetooth and need a Wi-Fi link, the helper requests
+Wi-Fi Direct first when supported and falls back to the peer's temporary Wi-Fi
+hotspot. Transfers that start on a shared network use that connection. If a Wi-Fi
+link cannot be negotiated, an incoming transfer of up to 512 KiB can finish over
+Bluetooth. Windows sends up to 64 KiB over Bluetooth and removes the temporary
+network connection when the transfer finishes. Availability depends on Bluetooth
+peripheral support, the Wi-Fi adapter, and the Android Quick Share version.
 
 ## Transfer features
 

@@ -877,14 +877,11 @@ impl LocalSend {
                 state
                     .update_transfer_progress(&job.transfer_id, job.total_bytes, None, None, None)
                     .await;
-                finish(
-                    state,
-                    app,
-                    &job.transfer_id,
-                    TransferStatus::Completed,
-                    &format!("Transfer completed in {saved_into}"),
-                )
-                .await;
+                state
+                    .complete_incoming_transfer(&job.transfer_id, &saved_into)
+                    .await;
+                state.finish_transfer(&job.transfer_id).await;
+                emit_transfers(state, app).await;
                 let _ = notifications::notify_info(
                     app,
                     "Files received",

@@ -180,6 +180,15 @@ pub async fn set_receive_enabled(
     enabled: bool,
 ) -> Result<AppSettings, String> {
     let settings = state.set_receive_enabled(enabled).await;
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        let receiver = app.state::<crate::quick_share::QuickShareState>();
+        let mut guard = receiver.lock().await;
+        if let Some(receiver) = guard.as_mut() {
+            receiver.snapshot(state.receive_enabled().await, &state).await;
+        }
+    }
     events::emit_settings_updated(&app, &settings)?;
     Ok(settings)
 }

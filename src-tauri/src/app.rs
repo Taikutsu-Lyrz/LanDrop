@@ -59,6 +59,8 @@ pub(crate) struct TransferOutcome {
     sequence: u64,
     occurred_at_ms: u64,
     completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_folder: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -751,7 +753,9 @@ impl AppState {
     }
 
     #[cfg(windows)]
-    pub(crate) fn record_transfer_outcome(&self, completed: bool) {
+    pub(crate) fn record_transfer_outcome(&self, completed: bool, received_folder: Option<String>) {
+        let received_folder = received_folder
+            .filter(|folder| completed && std::path::Path::new(folder).is_absolute());
         let mut outcomes = self.inner.transfer_outcomes.lock()
             .unwrap_or_else(|error| error.into_inner());
         let sequence = outcomes.back().map_or(1, |last| last.sequence + 1);
@@ -762,6 +766,7 @@ impl AppState {
             sequence,
             occurred_at_ms: now_ms(),
             completed,
+            received_folder,
         });
     }
 
@@ -770,6 +775,27 @@ impl AppState {
         transfer_id: &str,
         status: TransferStatus,
         current_file: Option<String>,
+    ) {
+        self.set_transfer_status_with_folder(transfer_id, status, current_file, None)
+            .await;
+    }
+
+    pub(crate) async fn complete_incoming_transfer(&self, transfer_id: &str, received_folder: &str) {
+        self.set_transfer_status_with_folder(
+            transfer_id,
+            TransferStatus::Completed,
+            Some(format!("Transfer completed in {received_folder}")),
+            Some(received_folder.to_owned()),
+        )
+        .await;
+    }
+
+    async fn set_transfer_status_with_folder(
+        &self,
+        transfer_id: &str,
+        status: TransferStatus,
+        current_file: Option<String>,
+        #[cfg_attr(not(windows), allow(unused_variables))] received_folder: Option<String>,
     ) {
         let mut transfers = self.inner.transfers.write().await;
         if let Some(summary) = transfers
@@ -804,7 +830,7 @@ impl AppState {
             }
             #[cfg(windows)]
             if !is_terminal && matches!(status, TransferStatus::Completed | TransferStatus::Failed) {
-                self.record_transfer_outcome(matches!(status, TransferStatus::Completed));
+                self.record_transfer_outcome(matches!(status, TransferStatus::Completed), received_folder);
             }
             summary.status = status;
             summary.current_file = current_file;
@@ -1224,6 +1250,40 @@ mod cancellation_tests {
         assert_eq!(transfer.completed_bytes, 1600);
         assert!(transfer.speed_mbps.is_none());
         assert!(transfer.eta_seconds.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn completed_incoming_transfer_exposes_its_destination_once() {
+        let state = AppState::new();
+        let folder = r"C:\Users\Test\Downloads\LanDrop\Transfer-001";
+        state
+            .upsert_transfer(TransferSummary {
+                transfer_id: "received-file".into(),
+                peer_name: "Phone".into(),
+                display_name: Some("photo.jpg".into()),
+                direction: TransferDirection::Incoming,
+                status: TransferStatus::Transferring,
+                file_count: 1,
+                total_bytes: 1600,
+                completed_bytes: 1600,
+                progress_pct: 100.0,
+                current_file: None,
+                speed_mbps: None,
+                eta_seconds: None,
+            })
+            .await;
+        state.complete_incoming_transfer("received-file", folder).await;
+        state.complete_incoming_transfer("received-file", folder).await;
+        state.record_transfer_outcome(false, Some(folder.into()));
+        state.record_transfer_outcome(true, Some("relative/path".into()));
+
+        let (_, outcomes) = state.transfer_outcomes();
+        let outcomes = serde_json::to_value(outcomes).unwrap();
+        assert_eq!(outcomes.as_array().unwrap().len(), 3);
+        assert_eq!(outcomes[0]["receivedFolder"], folder);
+        assert!(outcomes[1].get("receivedFolder").is_none());
+        assert!(outcomes[2].get("receivedFolder").is_none());
     }
 
     #[tokio::test]
